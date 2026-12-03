@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="ERP_", extra="ignore")
 
     database_url: str = "postgresql+psycopg://erp@localhost:55432/tally_erp"
+    # Where server errors are written (Admin > Error log); empty: backend/logs/errors.log
+    error_log: str = ""
 
     # Background sync worker
     sync_poll_seconds: int = 15            # how often the worker wakes up

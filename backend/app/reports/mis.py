@@ -248,7 +248,11 @@ def ledger_amounts(db: Session, company_id: uuid.UUID, from_date: date, to_date:
             value = -value   # a return reduces sales; shown as a positive return
         placed = defaultdict(lambda: ZERO)
         rest = value
-        for centre, a in allocs.get(eid, ()):
+        by_name = (settings.get("_purchase_ledger_div") or {}).get(lid) if cls == "purchase" else None
+        if by_name:
+            placed[by_name] += rest
+            rest = ZERO
+        for centre, a in (() if by_name else allocs.get(eid, ())):
             share = abs(a) / abs(amount) * value if amount else ZERO
             placed[cc_map.get(centre) or SHARED] += share
             rest -= share
@@ -704,16 +708,72 @@ def profit_and_loss(db: Session, company_id: uuid.UUID, from_date: date, to_date
     for rec in amounts.values():
         if rec["class"] != "purchase":
             continue
-        name = "Purchase" if rec["primary"] == "Purchase Accounts" else (
-            rec["head"] if rec["head"] not in CLASS_OF_PRIMARY else rec["name"])
+        if rec["primary"] == "Purchase Accounts" and settings.get("_purchase_ledger_div") is not None:
+            # the Coolace sheets: a column per group under Purchase Accounts (a ledger right under it on its own)
+            name = rec["head"] if rec["head"] != "Purchase Accounts" else rec["name"]
+        else:
+            name = "Purchase" if rec["primary"] == "Purchase Accounts" else (
+                rec["head"] if rec["head"] not in CLASS_OF_PRIMARY else rec["name"])
         h = heads.setdefault(name, zero())
         for k in keys:
             h[k] += rec["by"].get(k, ZERO)
+    if settings.get("_purchase_ledger_div") is not None:
+        # the Coolace sheets: import purchases (PURCHASE IMPORT GST) are cooler purchases, in its column
+        cooler = next((n for n in heads if re.search(r"COOLER", n, re.I) and not re.search(r"IMPORT", n, re.I)), None)
+        for n in [n for n in heads if cooler and re.search(r"IMPORT", n, re.I)]:
+            for k in keys:
+                heads[cooler][k] += heads[n][k]
+            del heads[n]
     purchase_heads = [{"head": n, "by": {k: m(v) for k, v in h.items()}, "total": m(sum(h.values(), ZERO))}
                       for n, h in sorted(heads.items(), key=lambda x: (x[0] != "Purchase", x[0]))]
     return {"from": str(from_date), "to": str(to_date), "divisions": settings["divisions"], "sections": sections,
             "month": month_key if one_month else None, "purchase_heads": purchase_heads,
             "shared_cost_centres": unmapped, "transfers": moved["rows"] if moved else None}
+
+
+# MIS Monthly (P&L) - Coolace: a purchase ledger's division by its group under Purchase Accounts (first match wins)
+PURCHASE_LEDGER_DIVISION = [(re.compile(r"\bCOC\b|CUSTOMI[SZ]ED", re.I), "coc"),
+                            (re.compile(r"HYD", re.I), "hydraulic"),
+                            (re.compile(r"COOLER|IMPORT", re.I), "cooler")]
+
+
+def purchase_ledger_divisions(db: Session, company_id: uuid.UUID, settings: dict) -> dict:
+    """{ledger id: division} for the purchase ledgers in a group under Purchase Accounts that says the division:
+    PURCHASE COC -> Customised Cooler, PURCHASES-HYDRO -> Hydraulic, Purchase - Oil Cooler and PURCHASE IMPORT
+    GST -> Cooler. A ledger right under Purchase Accounts (Rate Difference) has none."""
+    groups = _company_groups(db, company_id)
+    keys = {d["key"] for d in settings["divisions"]}
+    out = {}
+    for l in db.scalars(select(Ledger).where(Ledger.company_id == company_id)):
+        if ledger_class(l, groups, settings) != "purchase":
+            continue
+        g = groups.get(l.group_id)
+        under = " / ".join(g["path"][1:]) if g else ""          # the groups below the primary one
+        div = next((d for rx, d in PURCHASE_LEDGER_DIVISION if rx.search(under)), None) if under else None
+        if div in keys:
+            out[l.id] = div
+    return out
+
+
+def purchase_by_ledger(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, settings: dict) -> dict:
+    """The purchase block ledger by ledger: each purchase ledger, the division its amount went to (by its
+    group, else by cost centre / items: "by cost centre / items"), and the amount per division."""
+    amounts = ledger_amounts(db, company_id, from_date, to_date, settings)
+    fixed = settings.get("_purchase_ledger_div") or {}
+    divs = settings["divisions"]
+    names = {d["key"]: d["name"] for d in divs}
+    rows = []
+    for lid, rec in sorted(amounts.items(), key=lambda x: (x[0] not in fixed, x[1]["name"].upper())):
+        if rec["class"] != "purchase":
+            continue
+        vals = [rec["by"].get(d["key"], ZERO) for d in divs]
+        if not any(vals):
+            continue
+        rows.append({"category": rec["name"], "group": rec["head"], "division": names[fixed[lid]] if lid in fixed else "by cost centre / items",
+                     "values": [m(v) for v in vals] + [m(sum(vals, ZERO))]})
+    tot = [sum((Decimal(r["values"][i]) for r in rows), ZERO) for i in range(len(divs) + 1)]
+    rows.append({"category": "Total", "total": True, "values": [m(v) for v in tot]})
+    return {"title": "Purchase (ledger-wise)", "columns": [d["name"] for d in divs] + ["Total"], "rows": rows}
 
 
 # ------------------------------------------------------------------ the finance sheet by category, for every company

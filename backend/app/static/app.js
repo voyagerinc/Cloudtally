@@ -26,16 +26,50 @@ async function api(path, opts = {}) {
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (_) {   // e.g. "Internal Server Error" as plain text
-    if (!res.ok) throw new Error(`The server could not do this (${res.status} ${text.slice(0, 120) || res.statusText}). See the server log.`);
+    if (!res.ok) throw new Error(`The server could not do this (${res.status} ${text.slice(0, 120) || res.statusText}). A super admin finds the details under Admin > Error log.`);
     throw new Error("The server's answer could not be read.");
   }
   if (!res.ok) {
+    if (data && data.error_ref) lastErrorRef = data.error_ref;
     const d = data && data.detail;
     throw new Error(Array.isArray(d) ? d.map((x) => `${x.loc.slice(1).join(".")}: ${x.msg}`).join("; ") : d || res.statusText);
   }
   return data;
 }
 const cq = () => `company_id=${state.company}`;
+let lastErrorRef = null;
+
+// ------------------------------------------------------------------ Admin > Error log
+let errorRows = [];
+const errorText = (e) => [`Error ref ${e.ref} · ${e.at}`, `${e.method || ""} ${e.path || ""}`,
+  e.query && Object.keys(e.query).length ? `Query: ${Object.entries(e.query).map(([k, v]) => `${k}=${v}`).join("&")}` : "",
+  `User: ${e.user || "-"}`, `${e.error}: ${e.message}`, "", e.trace || ""].filter((x, i) => x || i === 5).join("\n");
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return true; } catch (_) {
+    const a = document.createElement("textarea"); a.value = t; document.body.appendChild(a); a.select();
+    const ok = document.execCommand("copy"); a.remove(); return ok;
+  }
+}
+function drawErrors() {
+  const f = $("#el-find").value.trim().toLowerCase();
+  const rows = errorRows.filter((e) => !f || errorText(e).toLowerCase().includes(f));
+  const report = (e) => (e.path || "").replace(/^\/api\/v1\//, "");
+  $("#el-list").innerHTML = rows.length ? rows.map((e, i) => `<details class="fs-block" ${e.ref === lastErrorRef ? "open" : ""}>
+      <summary><b>${esc(e.ref)}</b> · ${esc(when(e.at))} · ${esc(report(e))} · <span class="error">${esc(e.error)}: ${esc((e.message || "").slice(0, 160))}</span>
+        · ${esc(e.user || "")}</summary>
+      <p><button type="button" data-copy="${i}">Copy</button></p>
+      <pre class="small" style="white-space:pre-wrap;max-height:360px;overflow:auto">${esc(errorText(e))}</pre></details>`).join("")
+    : `<p class="muted">${errorRows.length ? "No error matches." : "No errors recorded. 👍"}</p>`;
+  $("#el-list").querySelectorAll("[data-copy]").forEach((b) => (b.onclick = async () => {
+    b.textContent = (await copyText(errorText(rows[+b.dataset.copy]))) ? "Copied" : "Copy failed";
+  }));
+}
+async function loadErrors() {
+  const r = await api("/admin/system/errors?limit=200");
+  errorRows = r.errors;
+  $("#el-file").textContent = `${r.errors.length} error${r.errors.length === 1 ? "" : "s"} · kept in ${r.file}`;
+  drawErrors();
+}
 
 function table(el, cols, rows, onClick) {
   const head = `<thead><tr>${cols.map((c) => `<th class="${c.num ? "num" : ""}">${esc(c.label)}</th>`).join("")}</tr></thead>`;
@@ -247,6 +281,20 @@ function resetCheck() { ppState.checked = false; $("#sync-progress").hidden = tr
 
 let currentTab = "dashboard";
 const renderers = {};
+renderers.errorlog = loadErrors;
+$("#el-refresh").onclick = () => loadErrors().catch((e) => alert(e.message));
+$("#el-find").oninput = () => drawErrors();
+$("#el-copy-all").onclick = async (e) => {
+  const f = $("#el-find").value.trim().toLowerCase();
+  const rows = errorRows.filter((x) => !f || errorText(x).toLowerCase().includes(f));
+  e.target.textContent = (await copyText(rows.map(errorText).join("\n\n----------\n\n"))) ? `Copied ${rows.length}` : "Copy failed";
+};
+$("#el-clear").onclick = async () => {
+  if (!confirm("Clear the error log? The errors listed here are deleted.")) return;
+  const r = await api("/admin/system/errors", { method: "DELETE" });
+  alert(`${r.cleared} error${r.cleared === 1 ? "" : "s"} cleared.`);
+  loadErrors().catch((e) => alert(e.message));
+};
 function show(tab) {
   if (!tabAllowed(tab)) tab = firstTab();
   if (!tab) { document.querySelectorAll(".tab").forEach((s) => (s.hidden = s.id !== "noaccess")); return; }
@@ -678,19 +726,43 @@ async function download(path, name) {
 }
 
 // ------------------------------------------------------------------ vouchers
-renderers.vouchers = async () => {
-  const p = new URLSearchParams({ limit: 200 });
+// Vouchers, newest first, 200 at a time: Show more adds the next 200 (a pull can bring thousands).
+const VPAGE = 200;
+let vRows = [];
+async function refreshVoucherTypes() {   // types pulled from Tally since the masters were loaded
+  if (!can("masters.read")) return;
+  const keep = $("#vf-type").value;
+  state.vtypes = await api(`/companies/${state.company}/masters/voucher-types`);
+  $("#vf-type").innerHTML = `<option value="">All types</option>` + state.vtypes.filter((v) => v.is_active && vtCan(v.name, "read"))
+    .map((v) => `<option>${esc(v.name)}</option>`).join("");
+  $("#vf-type").value = keep;
+}
+renderers.vouchers = async (more = false) => {
+  if (!more) await refreshVoucherTypes().catch(() => {});
+  const p = new URLSearchParams({ limit: VPAGE + 1, offset: more ? vRows.length : 0 });
   for (const [id, key] of [["#vf-from", "from_date"], ["#vf-to", "to_date"], ["#vf-type", "voucher_type"], ["#vf-sync", "sync_status"], ["#vf-q", "q"]])
     if ($(id).value) p.set(key, $(id).value);
-  const rows = await api(`/companies/${state.company}/vouchers?${p}`);
+  const got = await api(`/companies/${state.company}/vouchers?${p}`);
+  const hasMore = got.length > VPAGE;
+  vRows = (more ? vRows : []).concat(got.slice(0, VPAGE));
+  const rows = vRows;
+  $("#vmore").hidden = !hasMore;
+  $("#vcount").textContent = `${rows.length.toLocaleString("en-IN")} voucher(s) shown, newest first`
+    + (hasMore ? " · more below: click Show more, or narrow the dates / type" : "");
   table($("#vlist"), [
     { label: "Date", key: "date" }, { label: "Type", key: "voucher_type" }, { label: "No.", key: "voucher_number" },
-    { label: "Party", key: "party_ledger" }, { label: "Narration", key: "narration", wrap: true },
+    { label: "Ref no.", get: (r) => r.reference_no || "" }, { label: "Ref date", get: (r) => r.reference_date || "" },
+    { label: "Party", key: "party_ledger" },
+    ...(rows.some((r) => r.item) ? [
+      { label: "Item (made / moved)", wrap: true, get: (r) => (r.item ? r.item + (r.items > 1 ? ` (+${r.items - 1} more lines)` : "") : "") },
+      { label: "Qty", num: true, get: (r) => (r.item ? qtyText(r.quantity, r.unit) : "") },
+      { label: "Rate", num: true, get: (r) => (r.item ? money(r.rate) : "") }] : []), { label: "Narration", key: "narration", wrap: true },
     { label: "Amount", num: true, get: (r) => money(r.amount) }, { label: "Status", html: (r) => chip(r.status) },
     { label: "Sync", html: (r) => chip(r.sync_status) }, { label: "Origin", key: "source_system" }, { label: "v", key: "version", num: true },
   ], rows, (r) => openVoucher(r.id));
 };
 $("#vfilter").onsubmit = (e) => { e.preventDefault(); renderers.vouchers(); };
+$("#vmore").onclick = () => renderers.vouchers(true).catch((e) => alert(e.message));
 
 // Amendment history: every version with who changed it, where (ERP or Tally) and what changed.
 function changeText(v) {
@@ -700,7 +772,7 @@ function changeText(v) {
   return String(v);
 }
 const FIELD_LABEL = { voucher_number: "Voucher no.", date: "Date", narration: "Narration", party_ledger: "Party",
-  reference_no: "Reference", is_cancelled: "Cancelled", status: "Status", voucher_type: "Voucher type" };
+  reference_no: "Ref no.", reference_date: "Ref date", is_cancelled: "Cancelled", status: "Status", voucher_type: "Voucher type" };
 const fieldLabel = (f) => FIELD_LABEL[f] || f.replace(/^entries\[(.*)\]$/, "Ledger: $1").replace(/^inventory\[(.*)@(.*)\]$/, "Item: $1");
 async function historyHtml(id) {
   const versions = await api(`/vouchers/${id}/versions`);
@@ -716,6 +788,8 @@ async function historyHtml(id) {
 // Stock lines as Tally shows them: quantities without a sign. The stored sign (inward +, outward −) only
 // matters when one voucher moves stock both ways, as stock and manufacturing journals do; then an
 // In / Out column says which lines were produced and which consumed.
+// each stock line with its FIFO cost (from the voucher's fifo_costs, in the same order)
+const withFifo = (lines, v) => lines.map((l, n) => ({ ...l, fifo: (v.fifo_costs || [])[n] || null }));
 function inventoryTable(lines, groups = {}, custom = {}) {
   // Custom (TDL) fields of each item line / batch from Tally, e.g. chassis, motor, battery no.: a column each.
   const cfRows = custom.items || [];
@@ -732,6 +806,8 @@ function inventoryTable(lines, groups = {}, custom = {}) {
   const altText = (i) => (altQ(i) ? `${qtyNum(altQ(i))} ${i.alt_unit}` : "");
   const altRate = (i) => (altQ(i) && Number(i.amount) ? `${money(Math.abs(Number(i.amount)) / altQ(i))} / ${esc(i.alt_unit)}` : "");
   const part = (title, rows) => {
+    const costed = rows.some((i) => i.fifo);            // stock consumed / issued: its FIFO cost
+    const costSum = rows.reduce((a, i) => a + (i.fifo ? paise(i.fifo.cost) : 0), 0);
     const units = new Set(rows.map((i) => i.unit || ""));
     const altUnits = new Set(rows.filter(altQ).map((i) => i.alt_unit));
     const altSum = rows.reduce((a, i) => a + altQ(i), 0);
@@ -740,15 +816,21 @@ function inventoryTable(lines, groups = {}, custom = {}) {
     return `<h3>${esc(title)} <span class="muted small">${rows.length} item${rows.length === 1 ? "" : "s"}</span></h3>
       <table><thead><tr><th>Item</th><th>Item group</th><th class="num">Qty</th><th class="num">Alt. qty</th><th class="num">Rate</th>
       <th class="num" title="Amount ÷ alternate quantity">Alt. rate</th><th class="num">Amount</th>
+      ${costed ? (rows.some((i) => i.fifo && i.fifo.made)
+        ? `<th class="num" title="Manufacturing rate: the FIFO cost of what was consumed, divided by the quantity made">Mfg. rate (FIFO)</th><th class="num" title="The FIFO cost of everything consumed in this voucher (shared by value when more than one item is made)">Mfg. cost (FIFO)</th>`
+        : `<th class="num" title="First in, first out: the cost of the oldest stock on hand on the voucher's date">Cost rate (FIFO)</th><th class="num">Cost value (FIFO)</th>`) : ""}
       <th>Godown</th><th>Batch</th>${cfCols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((i) =>
       `<tr><td>${esc(i.item)}</td><td>${esc(groups[i.item] || "")}</td>
         <td class="num">${Number(i.quantity) === 0 ? "value only" : esc(qtyText(i))}</td><td class="num">${esc(altText(i))}</td>
         <td class="num">${money(i.rate)}</td><td class="num">${altRate(i)}</td>
-        <td class="num">${money(i.amount)}</td><td>${esc(i.godown || "")}</td><td>${cfOf(i).length > 1 ? cfOf(i).map((r) => esc(r.batch || "")).join("<br>") : esc(i.batch || "")}</td>
+        <td class="num">${money(i.amount)}</td>
+        ${costed ? `<td class="num">${i.fifo && i.fifo.rate != null ? money(i.fifo.rate) : ""}</td><td class="num">${i.fifo ? money(i.fifo.cost) : ""}</td>` : ""}
+        <td>${esc(i.godown || "")}</td><td>${cfOf(i).length > 1 ? cfOf(i).map((r) => esc(r.batch || "")).join("<br>") : esc(i.batch || "")}</td>
         ${cfCols.map((c) => `<td>${cfCell(i, c)}</td>`).join("")}</tr>`).join("")}
       <tr class="total"><td><b>Total</b></td><td></td><td class="num"><b>${units.size === 1 ? esc(`${qtyNum(qty)} ${[...units][0]}`.trim()) : ""}</b></td>
         <td class="num"><b>${altUnits.size === 1 ? esc(`${qtyNum(altSum)} ${[...altUnits][0]}`) : ""}</b></td>
-        <td></td><td></td><td class="num"><b>${rupees(amount)}</b></td><td></td><td></td>${cfCols.map(() => "<td></td>").join("")}</tr></tbody></table>`;
+        <td></td><td></td><td class="num"><b>${rupees(amount)}</b></td>
+        ${costed ? `<td></td><td class="num"><b>${rupees(costSum)}</b></td>` : ""}<td></td><td></td>${cfCols.map(() => "<td></td>").join("")}</tr></tbody></table>`;
   };
   // stock and manufacturing journals move stock both ways: what came in and what went out, as separate tables
   if (mixed) return part("In (produced / received)", lines.filter((i) => dir(i) === "In"))
@@ -768,12 +850,13 @@ async function openVoucher(id) {
   const el = $("#vdetail"); el.hidden = false;
   el.innerHTML = `<div class="row between"><h3>${esc(d.voucher_type)} ${esc(d.voucher_number)} · ${esc(d.date)}</h3>
     <div>${chip(v.status)} ${chip(v.sync_status)} <span class="muted small">v${v.version} · by ${esc(v.updated_by)} · origin ${esc(v.source_system)}</span></div></div>
+    ${d.reference_no || d.reference_date ? `<p>Ref no. <b>${esc(d.reference_no || "")}</b>${d.reference_date ? ` · Ref date <b>${esc(d.reference_date)}</b>` : ""}</p>` : ""}
     <p>${esc(d.narration)}</p>
     <table><thead><tr><th>Ledger</th><th class="num">Debit</th><th class="num">Credit</th><th>Bills</th><th>Bank</th></tr></thead><tbody>
     ${d.entries.map((e) => `<tr><td>${esc(e.ledger)}</td><td class="num">${+e.amount > 0 ? money(e.amount) : ""}</td><td class="num">${+e.amount < 0 ? money(-e.amount) : ""}</td>
       <td>${e.bills.map((b) => esc(`${b.type} ${b.name || ""}`)).join(", ")}</td><td>${e.bank.map((b) => esc(`${b.transaction_type || ""} ${b.instrument_no || ""}`)).join(", ")}</td></tr>`).join("")}
     </tbody></table>
-    ${d.inventory.length ? inventoryTable(d.inventory, v.item_groups || {}, d.custom_fields || {}) : ""}
+    ${d.inventory.length ? inventoryTable(withFifo(d.inventory, v), v.item_groups || {}, d.custom_fields || {}) : ""}
     ${statutoryHtml(d.statutory || {})}
     ${customFieldsHtml({ ...(d.custom_fields || {}), itemsInTable: d.inventory.length > 0 })}
     <p class="small muted">${v.tally ? `Tally: MasterID ${esc(v.tally.master_id)} · AlterID ${esc(v.tally.alter_id)} · GUID ${esc(v.tally.guid)} · last sync ${when(v.tally.last_synced_at)}
@@ -1113,7 +1196,7 @@ async function editVoucher(v) {
   $("#entry-title").textContent = `Edit ${d.voucher_type} ${d.voucher_number}`;
   $("#ve-id").value = v.id; $("#ve-version").value = v.version;
   $("#ve-type").value = d.voucher_type; $("#ve-number").value = d.voucher_number; $("#ve-date").value = d.date;
-  $("#ve-party").value = d.party_ledger || ""; $("#ve-ref").value = d.reference_no || ""; $("#ve-narration").value = d.narration || "";
+  $("#ve-party").value = d.party_ledger || ""; $("#ve-ref").value = d.reference_no || ""; $("#ve-refdate").value = d.reference_date || ""; $("#ve-narration").value = d.narration || "";
   const vt = vtOf(d.voucher_type);
   // An invoice saved with ledgers only (no items) opens as an accounting invoice.
   $("#ve-acc-mode").checked = ACC_INVOICE_BASES.includes(vt.base_type) && !d.inventory.length;
@@ -1152,7 +1235,7 @@ function entryBody(prev) {
   const vt = vtOf($("#ve-type").value), b = vt.base_type, books = vt.affects_accounts !== false;
   const head = {
     voucher_type: $("#ve-type").value, voucher_number: $("#ve-number").value || null, date: $("#ve-date").value,
-    party_ledger: $("#ve-party").value || null, reference_no: $("#ve-ref").value || null, narration: $("#ve-narration").value,
+    party_ledger: $("#ve-party").value || null, reference_no: $("#ve-ref").value || null, reference_date: $("#ve-refdate").value || null, narration: $("#ve-narration").value,
   };
   const inv = (l, inward, ledger = null) => ({ item: l.item, quantity: (inward ? l.qty : -l.qty).toString(), unit: l.unit, rate: l.rate.toString(),
     amount: l.amount.toFixed(2), godown: l.godown, batch: l.batch, ledger, ...(l.qty ? {} : { direction: inward ? "in" : "out" }),
@@ -1268,7 +1351,7 @@ function reportUrl(fmt) {
   if (name === "outstanding-payable") { path = "outstanding"; p.set("kind", "payable"); }
   if (name === "receivables-eway") { path = "outstanding"; p.set("basis", "eway"); }
   if (name === "receivables-eway-monthly") { path = "outstanding-monthly"; p.set("fifo", ageingSetting().fifo); }
-  if (name.startsWith("register-")) { path = "register"; p.set("base_type", name.split("-")[1]); }
+  if (name.startsWith("register-")) { path = "register"; p.set("base_type", name.split("-")[1]); if (registerItems) p.set("items", "true"); }
   if (["balance-sheet", "outstanding"].includes(path)) { if (t) p.set("as_of", t); }
   if (path === "outstanding") {
     const by = ageingSetting().by;
@@ -1277,12 +1360,15 @@ function reportUrl(fmt) {
   }
   if (path === "hsn-summary") p.set("side", gstChoice.hsnSide);
   else { if (f) p.set("from_date", f); if (t) p.set("to_date", t); }
-  if (name === "stock-journal" || name.startsWith("material-transfer-wip") || name === "wo-manufacturing") {
+  if (name === "fg-consumption") { p.set("basis", fgChoice.basis); p.set("level", fgChoice.level); }
+  if (name === "mfg-vouchers") p.set("level", fgChoice.level);
+  if (name === "fg-store" && fgChoice.store) p.set("store", fgChoice.store);
+  if (name === "stock-journal" || name.startsWith("material-transfer-wip") || ["wo-manufacturing", "fg-consumption", "mfg-vouchers", "fg-store"].includes(name)) {
     const f2 = analysisParams();
     for (const k of ["item", "stock_group"]) if (f2[k]) p.set(k, f2[k]);
     if (sjType && name === "stock-journal") p.set("voucher_type", sjType);
   }
-  if (name in ANALYSIS || ["fifo-costing", "fifo-monthly", "godown-summary", "sales-group-wise", "sales-group-units", "sales-item-units"].includes(name)) {
+  if (name in ANALYSIS || ["fifo-costing", "fifo-monthly", "godown-summary", "sales-group-wise", "sales-group-units", "sales-item-units", "purchase-item-wise", "item-ledger"].includes(name)) {
     for (const [k, v] of Object.entries(analysisParams())) p.set(k, v);
     if (name in ANALYSIS) p.set("by", $("#ra-by").value);
     if (["sales-group-wise", "sales-group-units"].includes(name) && $("#ra-view").value === "item") p.set("view", "item");
@@ -1310,14 +1396,18 @@ async function loadAnalysisFilters() {
 }
 function showAnalysisControls() {
   const name = $("#r-name").value;
-  const trade = name in ANALYSIS, fifo = ["fifo-costing", "fifo-monthly", "godown-summary"].includes(name), grouped = ["sales-group-wise", "sales-group-units", "sales-item-units"].includes(name);
-  const journal = name === "stock-journal" || name.startsWith("material-transfer-wip") || name === "wo-manufacturing";
-  $("#ra-filters").hidden = !(trade || fifo || grouped || journal);
-  $("#ra-cat").closest("label").hidden = journal;
+  const trade = name in ANALYSIS, fifo = ["fifo-costing", "fifo-monthly", "godown-summary"].includes(name), grouped = ["sales-group-wise", "sales-group-units", "sales-item-units", "purchase-item-wise"].includes(name);
+  const journal = name === "stock-journal" || name.startsWith("material-transfer-wip") || ["wo-manufacturing", "fg-consumption", "mfg-vouchers", "fg-store"].includes(name);
+  const itemLedger = name === "item-ledger";
+  $("#ra-filters").hidden = !(trade || fifo || grouped || journal || itemLedger);
+  $("#ra-group").closest("label").hidden = itemLedger;
+  $("#ra-cat").closest("label").hidden = journal || itemLedger;
   $("#ra-by-label").hidden = !trade;
   ["#ra-party-label", "#ra-returns-label"].forEach((id) => ($(id).hidden = !(trade || grouped)));
-  $("#ra-item-label").hidden = grouped && name !== "sales-item-units";
-  $("#ra-view-label").hidden = !grouped || name === "sales-item-units";
+  $("#ra-item-label").hidden = grouped && !["sales-item-units", "purchase-item-wise"].includes(name);
+  if (itemLedger) { ["#ra-by-label", "#ra-party-label", "#ra-returns-label", "#ra-view-label"].forEach((id) => ($(id).hidden = true));
+    $("#ra-item-label").hidden = false; loadAnalysisFilters().catch(() => {}); }
+  $("#ra-view-label").hidden = !grouped || ["sales-item-units", "purchase-item-wise"].includes(name);
   if (journal) loadAnalysisFilters().catch(() => {});
   if (COSTED[name] && $("#ra-by").dataset.touched !== "1") $("#ra-by").value = COSTED[name].by;
   if (trade || fifo || grouped) loadAnalysisFilters().catch(() => {});
@@ -1455,6 +1545,180 @@ async function stockJournalView(el, report = "stock-journal") {
 }
 
 // WO Manufacturing vouchers: each produced item expands into the consumed item groups, and those into items.
+// Finished goods-wise consumption by group, worked back from the manufacturing vouchers
+const fgChoice = { basis: "sold", level: "main", store: "" };
+async function fgConsumptionView(el) {
+  await loadAnalysisFilters();
+  const f = analysisParams();
+  const p = rParams();
+  for (const k of ["item", "stock_group"]) if (f[k]) p.set(k, f[k]);
+  p.set("basis", fgChoice.basis); p.set("level", fgChoice.level);
+  const r = await api(`/reports/fg-consumption?${p}`);
+  if (r.basis === "movement") return fgMovementView(el, r);
+  const sold = r.basis === "sold", store = r.basis === "store";
+  const worthLabel = { sold: "Sales value", produced: "Value made", store: "Stock value (FIFO)" }[r.basis];
+  // one numeric key per consumed group, so the table can filter and total it
+  const gk = (g) => `g:${g}`;
+  r.rows = r.items.map((x) => ({ ...x, key: x.item_id, ...Object.fromEntries(r.columns.map((g) => [gk(g), (x.groups[g] || {}).value || null])) }));
+  r.sum_keys = [...r.columns.map(gk), "sale_value"];
+  r.click_text = "manufacturing vouchers";
+  const share = (x, g) => { const v = Number(x[gk(g)]) || 0, t = Number(x.value) || 0; return t && v ? `<span class="muted small"> ${((v / t) * 100).toFixed(1)}%</span>` : ""; };
+  const recipeNote = sold
+    ? "Each finished good sold in the period (returns deducted): its consumption worked back from its manufacturing vouchers, against its sales value"
+    : store ? `Finished goods lying in the finished goods stores (${(r.stores || []).join(", ") || "none found"}) on ${r.to}: the material they hold, worked back from their manufacturing vouchers, against their stock value`
+    : "What the period's manufacturing vouchers consumed for each finished good";
+  itemWiseTable(el, r, recipeNote, [
+    ...(store ? [{ label: "Qty in store", num: true, get: (x) => qtyText(x.quantity, x.unit) }] : []),
+    { label: worthLabel, num: true, get: (x) => money(x.sale_value) },
+    ...(sold || store ? [{ label: "Recipe from", get: (x) => (x.kind === "total" ? "" : x.recipe === "period" ? "this period" : "earlier vouchers") }] : []),
+    ...r.columns.map((g) => ({ label: g, num: true, html: (x) => (x[gk(g)] == null ? "" : money(x[gk(g)]) + (x.kind === "total" ? "" : share(x, g))) })),
+    { label: "Total consumption", num: true, get: (x) => money(x.value) },
+    { label: `Consumption % of ${worthLabel.replace(" (FIFO)", "").toLowerCase()}`, num: true,
+      get: (x) => (Number(x.sale_value) ? `${((Number(x.value) / Number(x.sale_value)) * 100).toFixed(2)}%` : "") },
+  ], (x) => drillTo(`${x.stock_item}: manufacturing vouchers`, (e2) => woForItem(e2, x.key)));
+  fgChoiceBar(el);
+  if (r.no_recipe.length) {
+    const n = document.createElement("p");
+    n.className = "small muted";
+    n.innerHTML = `Not counted: ${r.no_recipe.length} item${r.no_recipe.length === 1 ? "" : "s"} sold with no manufacturing voucher
+      (bought and sold as they are): ${r.no_recipe.map((x) => esc(`${x.stock_item} (${money(x.sale_value)})`)).join(", ")}.`;
+    el.appendChild(n);
+  }
+}
+// the choices: basis and group level, above the report
+function fgChoiceBar(el) {
+  const bar = document.createElement("div");
+  bar.className = "tree-tools";
+  bar.innerHTML = `<label>Basis <select id="fg-basis"><option value="sold">Reverse calculation: quantity sold × consumption per unit</option>
+      <option value="produced">Actual: consumed in the period's manufacturing vouchers</option>
+      <option value="store">Reverse calculation: finished goods store (stock at the period end)</option>
+      <option value="movement">RM by stock group: manufacturing vouchers vs FG store opening, inward, outward, closing</option></select></label>
+    <label>Group <select id="fg-level"><option value="main">Main stock group</option><option value="group">Stock group</option></select></label>`;
+  el.prepend(bar);
+  $("#fg-basis").value = fgChoice.basis; $("#fg-level").value = fgChoice.level;
+  $("#fg-basis").onchange = (e) => { fgChoice.basis = e.target.value; fgConsumptionView(el); };
+  $("#fg-level").onchange = (e) => { fgChoice.level = e.target.value; fgConsumptionView(el); };
+}
+// RM consumption by stock group: all manufacturing vouchers, and the FG store's opening, inward, outward and
+// closing turned back into the material they hold
+function fgMovementView(el, r) {
+  const n = (v) => Number(v) || 0;
+  const neg = (v) => (n(v) < 0 ? ` class="num neg"` : ` class="num"`);
+  const gRow = (x, total) => `<tr class="${total ? "total" : ""}"><td>${esc(x.group)}</td><td class="num">${money(x.consumed)}</td>
+    <td${neg(x.opening)}>${money(x.opening)}</td><td class="num">${money(x.inward)}</td><td class="num">${money(x.outward)}</td>
+    <td${neg(x.closing)}>${money(x.closing)}</td><td class="num">${money((n(x.consumed) - n(x.inward)).toFixed(2))}</td></tr>`;
+  const items = r.items.map((x) => `<tr class="click" data-item="${esc(x.item_id)}" data-name="${esc(x.stock_item)}"><td>${esc(x.stock_item)}</td>
+    <td>${x.recipe === "period" ? "this period" : "earlier vouchers"}</td><td class="num">${money(x.rm_per_unit)}</td>
+    ${["opening", "inward", "outward", "closing"].map((k) => `<td${neg(x[k + "_qty"])}>${qtyText(x[k + "_qty"], x.unit)}</td><td${neg(x[k + "_rm"])}>${money(x[k + "_rm"])}</td>`).join("")}</tr>`).join("");
+  el.innerHTML = `<p class="muted">${esc(r.from)} to ${esc(r.to)} · FG stores: ${esc((r.stores || []).join(", ") || "none found")}</p>
+    <p class="small muted">RM consumed: what all the period's manufacturing vouchers consumed, by the consumed items' ${r.level === "main" ? "main stock group" : "stock group"}.
+      FG store columns: the finished goods' quantities in those stores (opening, came in, went out, closing, as Tally keeps them by godown)
+      × each finished good's material per unit from its manufacturing vouchers (this period's, else earlier ones). Opening + inward − outward = closing.
+      A negative figure means Tally's quantity in the store went below zero (more went out of it than was booked into it).</p>
+    <div class="tablewrap"><table><thead><tr><th>Stock group</th><th class="num">RM consumed (manufacturing vouchers)</th><th class="num">FG store opening</th>
+      <th class="num">FG store inward</th><th class="num">FG outward</th><th class="num">FG store closing</th><th class="num" title="Made but not booked into an FG store (sub-assemblies, WIP, other godowns)">Consumed − inward</th></tr></thead>
+      <tbody>${r.rows.map((x) => gRow(x)).join("")}</tbody><tfoot>${gRow({ group: "Total (material)", ...r.total }, true)}
+      <tr class="total muted"><td>FG store at FIFO value</td><td></td><td class="num">${money(r.fifo.opening)}</td><td class="num">${money(r.fifo.inward)}</td>
+        <td class="num">${money(r.fifo.outward)}</td><td class="num">${money(r.fifo.closing)}</td><td></td></tr></tfoot></table></div>
+    <h3>Finished goods in the FG stores</h3><p class="small muted">Click an item for its manufacturing vouchers.</p>
+    <div class="tablewrap full"><table><thead><tr><th>Finished good</th><th>Recipe from</th><th class="num">Material per unit</th>
+      <th class="num">Opening qty</th><th class="num">Opening material</th><th class="num">Inward qty</th><th class="num">Inward material</th>
+      <th class="num">Outward qty</th><th class="num">Outward material</th><th class="num">Closing qty</th><th class="num">Closing material</th></tr></thead>
+      <tbody>${items || `<tr><td colspan="11" class="muted">No finished goods in the FG stores</td></tr>`}</tbody></table></div>`;
+  fgChoiceBar(el);
+  el.querySelectorAll("tr[data-item]").forEach((tr) => (tr.onclick = () =>
+    drillTo(`${tr.dataset.name}: manufacturing vouchers`, (e2) => woForItem(e2, tr.dataset.item))));
+}
+// Every manufacturing voucher: voucher number, FG item made and what was consumed for it by group
+async function mfgVouchersView(el) {
+  await loadAnalysisFilters();
+  const f = analysisParams();
+  const p = rParams();
+  for (const k of ["item", "stock_group"]) if (f[k]) p.set(k, f[k]);
+  p.set("level", fgChoice.level);
+  const r = await api(`/reports/mfg-vouchers?${p}`);
+  const gk = (g) => `g:${g}`;
+  r.rows = r.items.map((x) => ({ ...x, key: x.item_id, ...Object.fromEntries(r.columns.map((g) => [gk(g), x.groups[g] || null])) }));
+  r.sum_keys = [...r.columns.map(gk), "made_value"];
+  r.sum_once = ["fg_stock_value"];       // the same item's stock repeats on its every voucher: counted once
+  r.click_text = "voucher";
+  itemWiseTable(el, r, `${r.total.vouchers} manufacturing vouchers (${r.voucher_types.join(", ") || "none"})`, [
+    { label: "Date", get: (x) => x.date || "" },
+    { label: "Voucher type", get: (x) => x.voucher_type || "" },
+    { label: "Voucher no.", get: (x) => (x.kind === "total" ? "" : x.voucher_number || "(no number in Tally)") },
+    { label: "Qty made", num: true, get: (x) => qtyText(x.quantity, x.unit) },
+    ...r.columns.map((g) => ({ label: g, num: true, get: (x) => (x[gk(g)] == null ? "" : money(x[gk(g)])) })),
+    { label: "Total consumption", num: true, get: (x) => money(x.value) },
+    { label: "Per unit", num: true, get: (x) => (x.kind === "total" || x.rate == null ? "" : money(x.rate)) },
+    { label: "Value made", num: true, get: (x) => money(x.made_value) },
+    { label: `FG stock qty on ${r.to}`, num: true, get: (x) => (x.kind === "total" ? "" : qtyText(x.fg_stock_qty, x.unit)) },
+    { label: `FG stock value on ${r.to} (FIFO)`, num: true, get: (x) => money(x.fg_stock_value) },
+  ], (x) => openVoucher(x.voucher_id));
+  // the first column is the FG item
+  el.querySelector("#t thead tr th").textContent = "FG item";
+  const bar = document.createElement("div");
+  bar.className = "tree-tools";
+  bar.innerHTML = `<label>Consumption by <select id="mv-level"><option value="main">Main stock group</option><option value="group">Stock group</option></select></label>`;
+  el.prepend(bar);
+  $("#mv-level").value = fgChoice.level;
+  $("#mv-level").onchange = (e) => { fgChoice.level = e.target.value; mfgVouchersView(el); };
+}
+// The finished goods store, item by item: opening, inward, outward on sales invoices and other, closing
+async function fgStoreView(el) {
+  await loadAnalysisFilters();
+  const f = analysisParams();
+  const p = rParams();
+  for (const k of ["item", "stock_group"]) if (f[k]) p.set(k, f[k]);
+  if (fgChoice.store) p.set("store", fgChoice.store);
+  const r = await api(`/reports/fg-store?${p}`);
+  r.rows = r.items.map((x) => ({ ...x, key: x.item_id }));
+  r.sum_keys = ["opening_qty", "opening_value", "in_qty", "in_value", "made_value", "sales_qty", "sales_cost", "sales_value",
+    "other_out_qty", "other_out_cost", "closing_qty", "closing_value"];
+  r.click_text = "sales invoices";
+  const q = (k) => (x) => qtyText(x[k], x.unit);
+  const v = (k) => (x) => money(x[k]);
+  const neg = (k) => (x) => (Number(x[k]) < 0 ? `<span class="error">${money(x[k])}</span>` : money(x[k]));
+  itemWiseTable(el, r, `FG stores: ${(fgChoice.store ? [fgChoice.store] : r.stores).join(", ") || "none found"}`, [
+    { label: "Opening qty", num: true, get: q("opening_qty") }, { label: "Opening value", num: true, get: v("opening_value") },
+    { label: "Inward qty", num: true, get: q("in_qty") },
+    { label: "Inward value", num: true, html: (x) => money(x.in_value) + (x.kind === "total" || x.in_value === x.made_value ? ""
+      : `<span class="muted small" title="from manufacturing / stock journals; the rest: sales returns and other inward"> (mfg ${money(x.made_value)})</span>`) },
+    { label: "Outward on sales invoices qty", num: true, get: q("sales_qty") },
+    { label: "Outward on sales invoices cost (FIFO)", num: true, get: v("sales_cost") },
+    { label: "Sales invoice value", num: true, get: v("sales_value") },
+    { label: "Other outward qty", num: true, get: q("other_out_qty") },
+    { label: "Other outward cost (FIFO)", num: true, get: v("other_out_cost") },
+    { label: "Closing qty", num: true, html: (x) => (Number(x.closing_qty) < 0 ? `<span class="error">${qtyText(x.closing_qty, x.unit)}</span>` : qtyText(x.closing_qty, x.unit)) },
+    { label: "Closing value", num: true, html: neg("closing_value") },
+  ]);
+  const bar = document.createElement("div");
+  bar.className = "tree-tools";
+  bar.innerHTML = `<label>Store <select id="fs-store"><option value="">All FG stores</option>${r.stores.map((s) => `<option>${esc(s)}</option>`).join("")}</select></label>`;
+  el.prepend(bar);
+  $("#fs-store").value = fgChoice.store || "";
+  $("#fs-store").onchange = (e) => { fgChoice.store = e.target.value; fgStoreView(el); };
+  const note = document.createElement("p");
+  note.className = "small muted";
+  note.textContent = "Quantities are those of the FG store godowns as Tally keeps them. Inward is at its value (from manufacturing at the voucher's value), "
+    + "outward at FIFO cost, opening and closing at the item's FIFO rate. Other outward: transfers, delivery notes and issues out of the store. "
+    + "A negative closing (in red) means more left the store in Tally than was booked into it.";
+  el.appendChild(note);
+}
+// the manufacturing vouchers of one finished good, in the period
+async function woForItem(el, itemId) {
+  const p = rParams();
+  p.set("item", itemId);
+  el.innerHTML = `<p class="muted">Loading…</p>`;
+  const r = await api(`/reports/fg-consumption/vouchers?${p}`);
+  const vs = r.vouchers;
+  el.innerHTML = vs.length ? `<p class="muted">${vs.length} voucher${vs.length === 1 ? "" : "s"} that made it in ${esc(r.from)} to ${esc(r.to)}</p>`
+    + vs.map((v) => `<details class="fs-block"><summary><b>${esc(v.voucher_type)} ${esc(v.voucher_number || "")}</b> · ${esc(v.date)} ·
+        made ${v.in.map((x) => esc(`${x.item} ${x.quantity} ${x.unit || ""}`)).join(", ")} · consumed ${money(v.out_total.amount)}</summary>
+        <div class="tablewrap"><table><thead><tr><th>Consumed item</th><th>Stock group</th><th>Main group</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Value</th></tr></thead><tbody>
+        ${v.out.map((x) => `<tr><td>${esc(x.item)}</td><td>${esc(x.item_group || "")}</td><td>${esc(x.main_group || "")}</td><td class="num">${qtyText(x.quantity, x.unit)}</td><td class="num">${money(x.rate)}</td><td class="num">${money(x.amount)}</td></tr>`).join("")}
+        </tbody></table></div></details>`).join("")
+    : `<p class="muted">No manufacturing voucher made this item in the period: its consumption per unit comes from earlier vouchers.</p>`;
+}
 async function woManufacturingView(el) {
   await loadAnalysisFilters();
   const f = analysisParams();
@@ -1495,16 +1759,95 @@ async function woManufacturingView(el) {
   ], roots, { title: "Produced item / consumed group / item" });
 }
 
+// Stock item ledger: pick an item; every movement with inward / outward and the closing qty and FIFO value.
+async function itemLedgerView(el, itemId) {
+  await loadAnalysisFilters();
+  const id = itemId || analysisParams().item;
+  if (!id) { el.innerHTML = `<p class="muted">Choose a <b>stock item</b> in the Item box above, then click Show.</p>`; return; }
+  const r = await api(`/reports/item-ledger?${rParams({ item: id })}`);
+  const u = r.unit ? ` ${esc(r.unit)}` : "";
+  const q = (v) => (v == null || v === "" ? "" : `${Number(v).toLocaleString("en-IN", { maximumFractionDigits: 4 })}${u}`);
+  const mo = (v) => (v == null ? "" : money(v));
+  const rt = (v) => (v == null ? "" : ` · @ ${money(v)}${r.unit ? `/${esc(r.unit)}` : ""}`);
+  const tallyRate = (t) => (t && t.closing_rate != null ? `@ ${money(t.closing_rate)}${r.unit ? `/${esc(r.unit)}` : ""}` : "—");
+  const tallyNote = (t) => (!t ? "" : `${q(t.closing_qty)} · ${mo(t.closing_value)} · `
+    + (t.source === "tally" ? `<b>Tally on ${esc(t.as_of)}</b>${t.method ? ` (${esc(t.method)})` : ""}`
+      : `as Tally sent it with the item${t.as_of ? ` on ${esc(t.as_of)}` : ""}, not on the report's date${t.note ? `: ${esc(t.note)}` : ""}`));
+  el.innerHTML = `<h3>${esc(r.item)}</h3><p class="muted">${esc(r.from)} to ${esc(r.to)} · values are FIFO (first in, first out) ·
+      click a movement to open its voucher</p>
+    <div class="cards">${[["Opening", q(r.opening_qty), `${mo(r.opening_value)}${rt(r.opening_rate)}`],
+      ["Inward", q(r.in_qty), `${mo(r.in_value)}${rt(r.in_rate)}`],
+      ["Outward", q(r.out_qty), `cost ${mo(r.out_cost)}${rt(r.cost_rate)}`],
+      ["Closing (FIFO)", q(r.closing_qty), `${mo(r.closing_value)}${rt(r.closing_rate)}`],
+      ["Tally closing", `<span id="il-tally-rate">${tallyRate(r.tally)}</span>`, `<span id="il-tally-note">${tallyNote(r.tally)}</span>
+        <br><button type="button" class="linklike" id="il-ask-tally">Get Tally's closing rate on ${esc(r.to)}</button>`]]
+      .map(([k, a, b]) => `<div class="card"><div class="k">${k}</div><div class="v">${a}</div><div class="small muted">${b}</div></div>`).join("")}</div>
+    ${Number(r.short_qty) ? `<p class="small error">${q(r.short_qty)} went out while the stock was below zero (issued before its receipt was entered); costed at the last known rate.</p>` : ""}
+    <div class="tablewrap full"><table id="t"></table></div>`;
+  const rows = [{ _class: "total", date: "", party: "Opening balance", closing_qty: r.opening_qty, closing_value: r.opening_value,
+    closing_rate: r.opening_rate },
+    ...r.lines,
+    { _class: "total", date: "", party: "Closing balance", in_qty: r.in_qty, in_value: r.in_value, out_qty: r.out_qty,
+      out_cost: r.out_cost, closing_qty: r.closing_qty, closing_value: r.closing_value,
+      in_rate: r.in_rate, cost_rate: r.cost_rate, closing_rate: r.closing_rate,
+      tally_closing_rate: null, tally_closing_value: null }];
+  table($("#t"), [
+    { label: "Date", key: "date" }, { label: "Type", get: (x) => x.voucher_type || "" }, { label: "No.", get: (x) => x.voucher_number || "" },
+    { label: "Particulars", get: (x) => x.party || "" }, { label: "Godown", get: (x) => x.godown || "" },
+    { label: "Inward qty", num: true, get: (x) => q(x.in_qty) }, { label: "Inward rate", num: true, get: (x) => mo(x.in_rate) },
+    { label: "Inward value", num: true, get: (x) => mo(x.in_value) },
+    { label: "Outward qty", num: true, get: (x) => q(x.out_qty) }, { label: "Outward rate", num: true, get: (x) => mo(x.out_rate) },
+    { label: "Outward value", num: true, get: (x) => mo(x.out_value) },
+    { label: "FIFO cost rate", num: true, get: (x) => mo(x.cost_rate) }, { label: "FIFO cost", num: true, get: (x) => mo(x.out_cost) },
+    { label: "Closing qty", num: true, get: (x) => q(x.closing_qty) }, { label: "Closing rate (FIFO)", num: true, get: (x) => mo(x.closing_rate) },
+    { label: "Closing value (FIFO)", num: true, get: (x) => mo(x.closing_value) },
+    { label: "Tally closing rate", num: true, get: (x) => mo(x.tally_closing_rate) },
+    { label: "Closing value (Tally)", num: true, get: (x) => mo(x.tally_closing_value) },
+  ], rows, (x) => x.voucher_id && drillVoucher(x.voucher_id, `${x.voucher_type} ${x.voucher_number}`));
+  $("#il-ask-tally").onclick = async (e) => {
+    e.target.disabled = true; $("#il-tally-note").textContent = "Asking Tally for this item…";
+    try {
+      const t = await api(`/reports/item-ledger/tally-closing?${rParams({ item: id })}`);
+      $("#il-tally-rate").innerHTML = tallyRate(t); $("#il-tally-note").innerHTML = tallyNote(t);
+      if (t.source === "tally") {      // on the Closing balance row too, next to the FIFO closing figures
+        const last = $("#t").querySelector("tbody tr:last-child");
+        const heads = [...$("#t").querySelectorAll("thead th")].map((th) => th.textContent);
+        for (const [label, v] of [["Tally closing rate", t.closing_rate], ["Closing value (Tally)", t.closing_value]]) {
+          const i = heads.indexOf(label);
+          if (i >= 0 && last) last.children[i].textContent = v == null ? "" : money(v);
+        }
+      }
+    } catch (err) { $("#il-tally-note").innerHTML = `<span class="error">${esc(err.message)}</span>`; }
+    finally { e.target.disabled = false; }
+  };
+}
+
+// Purchase item-wise: each stock item bought, in the main and the alternate unit, with its purchase rate in both.
+async function purchaseItemView(el) {
+  await loadAnalysisFilters();
+  const r = await api(`/reports/purchase-item-wise?${rParams(analysisParams())}`);
+  const counted = r.voucher_types.filter((t) => t.counted).map((t) => t.name).join(", ");
+  const rateH = (v, unit) => (v == null ? "" : `${money(v)}${unit ? `<span class="muted small">/${esc(unit)}</span>` : ""}`);
+  itemWiseTable(el, r, counted, [
+    { label: "Qty (main)", num: true, get: (x) => qtyText(x.quantity, x.unit) },
+    { label: "Purchase rate (main)", num: true, html: (x) => rateH(x.rate, x.unit) },
+    { label: "Qty (alternate)", num: true, get: (x) => qtyText(x.alt_quantity, x.alt_unit) },
+    { label: "Purchase rate (alternate)", num: true, html: (x) => rateH(x.alt_rate, x.alt_unit) },
+    { label: "Purchase value", num: true, get: (x) => money(x.value) },
+    { label: "Tax", num: true, get: (x) => money(x.tax) },
+  ], "purchase-register");
+}
+
 // Stock item-wise view of the group-wise sales reports: one row per item with its stock group and parent
 // group; an item opens its invoices.
-function itemWiseTable(el, r, counted, cols) {
+function itemWiseTable(el, r, counted, cols, drill = "sales-fifo-cost") {
   const all = [
     { label: "Stock item", get: (x) => x.stock_item },
     { label: "Stock group", get: (x) => x.stock_group || "" }, { label: "Parent group", get: (x) => x.parent_group || "" },
     ...cols,
   ];
   el.innerHTML = `<p class="muted">${esc(r.from)} to ${esc(r.to)} · ${esc(counted || "no voucher types")}`
-    + `${r.include_returns ? " · returns deducted" : ""} · <span id="iw-count"></span> · click an item for its invoices</p>`
+    + `${r.include_returns ? " · returns deducted" : ""} · <span id="iw-count"></span> · click an item for its ${r.click_text || (r.side === "purchase" ? "purchase invoices" : "invoices")}</p>`
     + `<p class="small muted">Type in the box under a heading to filter: text matches anywhere (e.g. <b>black</b>);
        numbers can use <b>&gt;</b>, <b>&lt;</b>, <b>&gt;=</b>, <b>&lt;=</b>, <b>=</b> (e.g. <b>&gt;100000</b>). The Total row adds up
        the rows shown. <button type="button" class="linklike" id="iw-clear">Clear filters</button></p>`
@@ -1535,7 +1878,11 @@ function itemWiseTable(el, r, counted, cols) {
     const rate = (v, q) => (q ? (v / q).toFixed(2) : null);
     const hasCost = rows.some((x) => x.cost != null);
     const groups = (k) => { const n = new Set(rows.map((x) => x[k]).filter(Boolean)).size; return `${n.toLocaleString("en-IN")} group${n === 1 ? "" : "s"}`; };
-    return { kind: "total", stock_item: `Total (${rows.length.toLocaleString("en-IN")} items)`, value: value.toFixed(2), tax: sum("tax").toFixed(2),
+    const once = (k) => { const seen = new Map(); rows.forEach((x) => seen.set(x.item_id || x.key, Number(x[k]) || 0));
+      return [...seen.values()].reduce((a, v) => a + v, 0).toFixed(2); };
+    return { kind: "total", ...Object.fromEntries((r.sum_keys || []).map((k) => [k, sum(k).toFixed(2)])),
+      ...Object.fromEntries((r.sum_once || []).map((k) => [k, once(k)])),
+      stock_item: `Total (${rows.length.toLocaleString("en-IN")} items)`, value: value.toFixed(2), tax: sum("tax").toFixed(2),
       stock_group: groups("stock_group"), parent_group: groups("parent_group"),
       quantity: +qty.toFixed(4), unit, alt_quantity: +aq.toFixed(4), alt_unit: alt, rate: rate(value, qty), alt_rate: rate(value, aq),
       ...(hasCost ? { cost: cost.toFixed(2), margin: (value - cost).toFixed(2), margin_pct: value ? ((value - cost) / value * 100).toFixed(2) : null,
@@ -1553,7 +1900,8 @@ function itemWiseTable(el, r, counted, cols) {
       : `${rows.length.toLocaleString("en-IN")} of ${r.rows.length.toLocaleString("en-IN")} stock items (filtered)`;
     t.querySelectorAll("tbody tr[data-i]").forEach((tr) => (tr.onclick = () => {
       const x = rows[+tr.dataset.i];
-      drillTo(x.stock_item, (e) => analysisView(e, "sales-fifo-cost", { by: "voucher", item: x.key }));
+      if (typeof drill === "function") return drill(x);
+      drillTo(x.stock_item, (e) => analysisView(e, drill === "purchase-register" ? "purchase-analysis" : drill, { by: "voucher", item: x.key }));
     }));
   };
   let timer = null;
@@ -1754,7 +2102,13 @@ async function misSheetView(el, report = "mis-finance-sheet") {
         <td>${esc(t.to)}</td><td>${esc(t.from)}</td><td>${esc(kinds[t.kind] || t.kind)}</td><td class="num">${t.vouchers}</td><td class="num">${money(t.value)}</td></tr>`).join("")}
       <tr class="total click" data-drill='${esc(JSON.stringify({ src: "", dst: "", kind: "", title: "All material used by another division" }))}'><td>Total</td><td></td><td></td><td class="num">${r.transfers.reduce((a, t) => a + t.vouchers, 0)}</td><td class="num">${money(r.transfers.reduce((a, t) => a + Number(t.value), 0).toFixed(2))}</td></tr>
       </tbody></table></div>` : `<p class="muted">No division used another division's material in this period.</p>`}</details>`;
-  const blocks = r.blocks.map((b, i) => block(b) + (i === 0 ? moved : "") + (i === 0 && r.purchase.columns.length > 1 ? block(r.purchase, false) : "")).join("");
+  // MIS Monthly (P&L) - Coolace: purchases ledger by ledger, with the division each one goes to
+  const cc = r.purchase_ledgers ? block({ ...r.purchase_ledgers, rows: r.purchase_ledgers.rows.map((x) => ({ ...x,
+    category: x.category + (x.group && !x.total ? ` [${x.group}]` : "") + (x.division ? ` (${x.division})` : "") })) }, false)
+    + `<p class="small muted">In this report a purchase ledger goes wholly to the division of its group under Purchase Accounts:
+      PURCHASE COC → Customised Cooler, PURCHASES-HYDRO → Hydraulic, Purchase - Oil Cooler and PURCHASE IMPORT GST → Cooler.
+      A ledger right under Purchase Accounts (Rate Difference) goes by cost centre, else by the items bought.</p>` : "";
+  const blocks = r.blocks.map((b, i) => block(b) + (i === 0 ? moved : "") + (i === 0 && r.purchase.columns.length > 1 ? block(r.purchase, false) : "") + (i === 0 ? cc : "")).join("");
   const basisNote = !generic ? "" : `<p class="small muted">Rows are this company's <b>${r.basis === "category" ? "stock item categories"
     : "top stock groups (it keeps no stock item categories)"}</b>. Sales, purchases and stock go to the category of their items;
     overheads and other amounts without items are shared by each ${r.basis === "category" ? "category" : "group"}'s share of the
@@ -2316,10 +2670,10 @@ renderers.reports = async () => {
     "purchase-analysis": (el) => analysisView(el, "purchase-analysis"),
     "sales-rm-cost": (el) => analysisView(el, "sales-rm-cost"),
     "sales-fifo-cost": (el) => analysisView(el, "sales-fifo-cost"),
-    "sales-group-wise": groupWiseView, "sales-group-units": groupUnitsView, "sales-item-units": (el) => groupUnitsView(el, "sales-item-units"), "stock-journal": (el) => stockJournalView(el), "material-transfer-wip": (el) => stockJournalView(el, "material-transfer-wip"),
+    "sales-group-wise": groupWiseView, "sales-group-units": groupUnitsView, "sales-item-units": (el) => groupUnitsView(el, "sales-item-units"), "purchase-item-wise": purchaseItemView, "item-ledger": (el) => itemLedgerView(el), "stock-journal": (el) => stockJournalView(el), "material-transfer-wip": (el) => stockJournalView(el, "material-transfer-wip"),
     "material-transfer-wip-main": (el) => stockJournalView(el, "material-transfer-wip-main"),
-    "wo-manufacturing": woManufacturingView,
-    "mis-finance-sheet": (el) => misSheetView(el), "mis-monthly-sheet": (el) => misSheetView(el, "mis-monthly-sheet"), "mis-finance-sheet-coolace": (el) => misSheetView(el, "mis-finance-sheet-coolace"),
+    "wo-manufacturing": woManufacturingView, "fg-consumption": fgConsumptionView, "mfg-vouchers": mfgVouchersView, "fg-store": fgStoreView,
+    "mis-finance-sheet": (el) => misSheetView(el), "mis-monthly-coolace": (el) => misSheetView(el, "mis-monthly-coolace"), "mis-monthly-sheet": (el) => misSheetView(el, "mis-monthly-sheet"), "mis-finance-sheet-coolace": (el) => misSheetView(el, "mis-finance-sheet-coolace"),
     "mis-pl": misPlView, "mis-expense": misExpenseView, "mis-exp-breakup": (el) => misBreakupView(el),
     "mis-deferred": misDeferredView,
     "fifo-costing": fifoView, "fifo-monthly": fifoMonthlyView, "godown-summary": godownSummaryView,
@@ -2799,16 +3153,40 @@ function vouchersByPeriod(vouchers, keyOf, labelOf) {
   }
   return [...groups.values()];
 }
+// Sales / Purchase Register; "Expand item-wise" opens each voucher into its stock items.
+let registerItems = false;
 async function registerView(el, base) {
-  const r = await api(`/reports/register?${rParams({ base_type: base })}`);
+  const r = await api(`/reports/register?${rParams({ base_type: base, ...(registerItems ? { items: "true" } : {}) })}`);
   const month = (v) => new Date(v.date).toLocaleString("en-IN", { month: "long", year: "numeric" });
   const skipped = (r.not_included || []).map((x) => `${x.vouchers} ${x.voucher_type}`).join(", ");
-  el.innerHTML = `<p class="muted">${esc(r.from)} to ${esc(r.to)} · months expand into vouchers · amount is the invoice value`
-    + `${skipped ? ` · not included, as in Tally: ${esc(skipped)}` : ""}</p><div id="t"></div>`
-    + `<p><b>Total ${money(r.total)}</b> · tax ${money(r.tax_total)}</p>`;
+  el.innerHTML = `<p class="muted">${esc(r.from)} to ${esc(r.to)} · months expand into vouchers${registerItems ? ", vouchers into items" : ""} · amount is the invoice value`
+    + `${skipped ? ` · not included, as in Tally: ${esc(skipped)}` : ""}</p>`
+    + `<label class="check"><input type="checkbox" id="reg-items" ${registerItems ? "checked" : ""}> <b>Expand item-wise</b>
+       <span class="small muted">(each voucher's items with quantity, alternate quantity, rate and amount; Excel / CSV get a row per item)</span></label>`
+    + `<div id="t"></div><p><b>Total ${money(r.total)}</b> · taxable value ${money(r.taxable_total)} · tax ${money(r.tax_total)}</p>`;
+  $("#reg-items").onchange = (e) => { registerItems = e.target.checked; registerView(el, base).catch((err) => alert(err.message)); };
+  const roots = vouchersByPeriod(r.vouchers, (v) => v.date.slice(0, 7), month);
+  for (const g of roots) {           // month totals of tax and of the taxable value
+    g.tax = g.children.reduce((a, n) => a + paise(n.v.tax), 0);
+    g.wt = g.children.reduce((a, n) => a + paise(n.v.taxable_value), 0);
+  }
+  roots.push({ label: "Total", cls: "total", amount: paise(r.total), tax: paise(r.tax_total), wt: paise(r.taxable_total) });
+  if (registerItems) for (const g of roots) for (const n of g.children || []) {
+    const items = n.v.items || [];
+    if (items.length) n.children = items.map((i) => ({ label: i.item, i, open: n.open }));
+  }
+  const q = (v, u) => (v == null ? "" : qtyText(v, u));
   treeTable($("#t"), [{ label: "Date", get: (n) => (n.v ? esc(n.v.date) : "") }, { label: "Party", get: (n) => (n.v ? esc(n.v.party || "") : "") },
-    { label: "GSTIN", get: (n) => (n.v ? esc(n.v.gstin || "") : "") }, { label: "Tax", num: true, get: (n) => (n.v ? money(n.v.tax) : "") },
-    ...amountCol], vouchersByPeriod(r.vouchers, (v) => v.date.slice(0, 7), month), { title: "Month / voucher" });
+    { label: "Ref no.", get: (n) => (n.v ? esc(n.v.reference_no || "") : "") },
+    { label: "GSTIN", get: (n) => (n.v ? esc(n.v.gstin || "") : "") },
+    ...(registerItems ? [
+      { label: "Qty", num: true, get: (n) => (n.i ? q(n.i.quantity, n.i.unit) : "") },
+      { label: "Alt. qty", num: true, get: (n) => (n.i ? q(n.i.alt_quantity, n.i.alt_unit) : "") },
+      { label: "Rate", num: true, get: (n) => (n.i ? money(n.i.rate) : "") },
+      { label: "Item amount", num: true, get: (n) => (n.i ? money(n.i.amount) : "") }] : []),
+    { label: "Taxable value", num: true, get: (n) => (n.v ? money(n.v.taxable_value) : n.wt != null ? rupees(n.wt) : "") },
+    { label: "Tax", num: true, get: (n) => (n.v ? money(n.v.tax) : n.tax != null ? rupees(n.tax) : "") },
+    ...amountCol], roots, { title: registerItems ? "Month / voucher / item" : "Month / voucher", expandDepth: registerItems ? 1 : 0 });
 }
 async function dayBookView(el) {
   const r = await api(`/reports/day-book?${rParams()}`);
@@ -2853,7 +3231,7 @@ async function voucherView(el, id) {
     ${d.party_ledger ? `<p>Party: <b>${esc(d.party_ledger)}</b>${d.reference_no ? ` · Ref ${esc(d.reference_no)}` : ""}</p>` : ""}
     <p>${esc(d.narration || "")}</p>
     ${d.entries.length ? `<table id="v-e"></table>` : `<p class="muted">No ledger entries (stock-only voucher)</p>`}
-    ${d.inventory.length ? inventoryTable(d.inventory, v.item_groups || {}, d.custom_fields || {}) : ""}
+    ${d.inventory.length ? inventoryTable(withFifo(d.inventory, v), v.item_groups || {}, d.custom_fields || {}) : ""}
     ${statutoryHtml(d.statutory || {})}
     ${customFieldsHtml({ ...(d.custom_fields || {}), itemsInTable: d.inventory.length > 0 })}
     <div id="v-hist"><p class="muted">Loading history…</p></div>`;

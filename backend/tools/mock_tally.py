@@ -53,6 +53,7 @@ class MockCompany:
         self.stock_groups: dict[str, dict] = {}
         self.godowns: dict[str, dict] = {}
         self.vouchers: dict[int, etree._Element] = {}
+        self.item_closing: dict[str, tuple] = {}     # name -> (qty, rate, value) Tally values it at
         for name_, parent, rev, pos in DEFAULT_GROUPS:
             self.groups[name_] = self._master(name_, parent=parent, isrevenue=rev, isdeemedpositive=pos)
         for vt in VOUCHER_TYPES:
@@ -108,6 +109,7 @@ class MockCompany:
 
 class MockTally:
     def __init__(self):
+        self.object_requests: list = []      # single-object exports: (name, to date)
         self.companies: dict[str, MockCompany] = {}
         self.lock = threading.RLock()
         self.fail_mode: str | None = None       # refuse | drop_after_write | error
@@ -192,6 +194,18 @@ class MockTally:
             body = "".join(f"<TALLYMESSAGE>{etree.tostring(el, encoding='unicode')}</TALLYMESSAGE>"
                            for el in (company.vouchers.values() if company else []) if el.findtext("DATE") == day)
             return f"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA>{body}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+        if (root.findtext(".//HEADER/TYPE") or "").strip() == "Object":      # one master by name
+            company = self.companies.get(company_name or "")
+            name = (root.findtext(".//HEADER/ID") or "").strip()
+            item = company.items.get(name) if company else None
+            if item is None:
+                return "<ENVELOPE><BODY><DATA><LINEERROR>Could not find Stock Item</LINEERROR></DATA></BODY></ENVELOPE>"
+            qty, rate, value = company.item_closing.get(name, ("0", "0", "0"))
+            unit = item.get("baseunits") or ""
+            self.object_requests.append((name, root.findtext(".//SVTODATE")))
+            return (f'<ENVELOPE><BODY><DATA><TALLYMESSAGE><STOCKITEM NAME="{escape(name)}"><NAME>{escape(name)}</NAME>'
+                    f"<CLOSINGBALANCE> {qty} {unit}</CLOSINGBALANCE><CLOSINGRATE>{rate}/{unit}</CLOSINGRATE>"
+                    f"<CLOSINGVALUE>-{value}</CLOSINGVALUE></STOCKITEM></TALLYMESSAGE></DATA></BODY></ENVELOPE>")
         ctype = (root.findtext(".//COLLECTION/TYPE") or "").strip()
         formula = root.findtext(".//SYSTEM") or ""
         if ctype == "Company":

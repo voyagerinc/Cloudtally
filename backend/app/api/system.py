@@ -44,6 +44,26 @@ def _status(base: Path) -> dict:
     return status
 
 
+@router.get("/errors")
+def server_errors(user: CurrentUser, limit: int = 200):
+    """The latest server errors (Admin > Error log), newest first."""
+    from app.core import errorlog
+    if not user.is_superadmin:
+        raise HTTPException(403, "Only a super admin can see the error log")
+    return {"errors": errorlog.recent(limit), "file": str(errorlog.log_path())}
+
+
+@router.delete("/errors")
+def clear_server_errors(db: DB, user: CurrentUser):
+    from app.core import errorlog
+    if not user.is_superadmin:
+        raise HTTPException(403, "Only a super admin can clear the error log")
+    n = errorlog.clear()
+    audit.record(db, actor_of(user), "errors.clear", "system", None, after={"cleared": n})
+    db.commit()
+    return {"cleared": n}
+
+
 @router.get("")
 def system_status(user: CurrentUser):
     base = _base(user)

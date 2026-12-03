@@ -168,6 +168,20 @@ class TallyClient:
             formula = '$Name = "' + name.replace('"', "") + '"'
         return [codec.parse_master(el) for el in self._collection(ctype, ctype.upper().replace(" ", ""), fetch, formula)]
 
+    def stock_item_closing(self, name: str, from_date: date, to_date: date) -> dict | None:
+        """One stock item's closing quantity, rate and value as Tally values it on to_date (its own costing
+        method). One small request: only this item, three fields."""
+        text = self.post(codec.export_object("Stock Item", name, ["Name", "ClosingBalance", "ClosingRate", "ClosingValue"],
+                                             self.company, from_date=from_date, to_date=to_date))
+        root = X.parse(text)
+        self._check_company(root, text)
+        el = next(root.iter("STOCKITEM"), None)
+        if el is None:
+            return None
+        qty, _ = X.quantity(X.txt(el, "CLOSINGBALANCE"))
+        return {"closing_qty": qty, "closing_rate": X.rate(X.txt(el, "CLOSINGRATE")) if X.txt(el, "CLOSINGRATE") else None,
+                "closing_value": -X.amount(X.txt(el, "CLOSINGVALUE")) if X.txt(el, "CLOSINGVALUE") else None}
+
     def day_book(self, day) -> list:
         """Tally's Day Book for one day, as Tally exports it (with every custom field): VOUCHER elements."""
         text = self.post(codec.export_day_book(self.company, day))

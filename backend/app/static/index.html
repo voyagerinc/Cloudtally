@@ -28,6 +28,7 @@
         <button data-tab="users" data-perm="users.manage">Users</button>
         <button data-tab="audit" data-perm="audit.read">Audit</button>
         <button data-tab="server" data-perm="superadmin">System admin</button>
+        <button data-tab="errorlog" data-perm="superadmin">Error log</button>
         <button data-tab="licence" data-perm="licence-client">Licence</button>
         <button data-tab="mylicence" data-perm="portal-customer">My licence</button>
       </div>
@@ -139,6 +140,8 @@
     <button>Search</button>
   </form>
   <table id="vlist"></table>
+  <div class="row" id="vmore-row"><span id="vcount" class="small muted"></span>
+    <button type="button" id="vmore" class="secondary" hidden>Show more</button></div>
   <div id="vdetail" class="panel" hidden></div>
 </section>
 
@@ -151,7 +154,8 @@
       <label>Number<input id="ve-number" placeholder="auto"></label>
       <label>Date<input id="ve-date" type="date" required></label>
       <label id="ve-party-label"><span id="ve-party-text">Party A/c name</span><input id="ve-party" list="ledger-names"></label>
-      <label>Reference<input id="ve-ref"></label>
+      <label title="e.g. the supplier's invoice no. on a purchase">Ref no.<input id="ve-ref"></label>
+      <label>Ref date<input type="date" id="ve-refdate"></label>
       <label id="ve-ledger-label" hidden><span id="ve-ledger-text">Sales ledger</span><input id="ve-itemledger" list="ledger-names"></label>
     </div>
     <p class="muted small" id="ve-mode-note"></p>
@@ -250,13 +254,19 @@
       <option value="sales-fifo-cost" data-report="sales-fifo-cost">Sales register with FIFO cost</option>
       <option value="sales-group-wise" data-report="sales-group-wise">Item group-wise sales</option>
       <option value="sales-group-units" data-report="sales-group-units">Item group-wise sales (main &amp; alternate unit)</option>
+      <option value="item-ledger" data-report="item-ledger">Stock item ledger (movements, closing qty &amp; value)</option>
+      <option value="purchase-item-wise" data-report="purchase-item-wise">Purchase item-wise (main &amp; alternate unit)</option>
       <option value="sales-item-units" data-report="sales-item-units">Item-wise sales with FIFO cost (main &amp; alternate unit)</option>
       <option value="material-transfer-wip" data-report="material-transfer-wip">Material transfer to WIP</option>
       <option value="material-transfer-wip-main" data-report="material-transfer-wip-main">Material transfer to WIP (main group)</option>
       <option value="wo-manufacturing" data-report="wo-manufacturing">WO manufacturing &amp; manufacturing journal</option>
+      <option value="fg-consumption" data-report="fg-consumption">Finished goods-wise consumption by group (reverse calculation from manufacturing)</option>
+      <option value="mfg-vouchers" data-report="mfg-vouchers">Manufacturing vouchers: FG item and consumption by group</option>
+      <option value="fg-store" data-report="fg-store">Finished goods store: item-wise opening, inward, outward (sales invoices), closing</option>
       <option value="stock-journal" data-report="stock-journal">Stock journal register (in / out)</option>
       <option value="mis-monthly-sheet" data-report="mis-monthly-sheet">MIS: Monthly finance sheet (P&amp;L)</option>
       <option value="mis-finance-sheet" data-report="mis-finance-sheet">Coolace MIS: Monthly finance sheet (P&amp;L)</option>
+      <option value="mis-monthly-coolace" data-report="mis-monthly-coolace">MIS Monthly (P&amp;L) - Coolace</option>
       <option value="mis-finance-sheet-coolace" data-report="mis-finance-sheet-coolace">Coolace: Monthly finance sheet (P&amp;L)</option>
       <option value="mis-pl" data-report="mis-pl">MIS: P&amp;L by division</option>
       <option value="mis-expense" data-report="mis-expense">MIS: Expenses by division</option>
@@ -494,6 +504,18 @@
 <section id="audit" class="tab" hidden>
   <h2>Audit trail</h2>
   <table id="atable"></table>
+</section>
+
+<section id="errorlog" class="tab" hidden>
+  <h2>Error log</h2>
+  <p class="muted">Errors the server did not expect, newest first. Each one's reference is the "Error ref" shown with the
+    message on screen. <b>Copy</b> puts the full details on the clipboard to send for a fix.</p>
+  <div class="tree-tools"><button type="button" id="el-refresh">Refresh</button>
+    <button type="button" id="el-copy-all">Copy all shown</button>
+    <button type="button" id="el-clear" class="danger">Clear the log</button>
+    <label>Find <input id="el-find" placeholder="ref, report, error …"></label></div>
+  <p class="small muted" id="el-file"></p>
+  <div id="el-list"></div>
 </section>
 
 <section id="users" class="tab" hidden>

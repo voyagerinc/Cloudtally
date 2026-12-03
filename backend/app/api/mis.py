@@ -21,7 +21,7 @@ from app.reports import mis, xlsx
 router = APIRouter(tags=["mis"])
 
 REPORT_KEYS = ("mis-pl", "mis-finance-sheet", "mis-finance-sheet-coolace", "mis-expense", "mis-exp-breakup",
-               "mis-deferred", "mis-monthly-sheet")
+               "mis-deferred", "mis-monthly-sheet", "mis-monthly-coolace")
 CSV_ROWS.update({k: "rows" for k in REPORT_KEYS})
 
 
@@ -156,6 +156,11 @@ def _sheet_grid(data: dict) -> list[list]:
             block(_transfer_block(data), with_month=False)
         if i == 0 and data["purchase"]["columns"] != ["Total"]:
             block(data["purchase"], with_month=False)
+        if i == 0 and data.get("purchase_ledgers"):
+            cc = data["purchase_ledgers"]
+            block({**cc, "rows": [{**r, "category": r["category"] + (f" [{r['group']}]" if r.get("group") and not r.get("total") else "")
+                                  + (f" ({r['division']})" if r.get("division") else "")}
+                                  for r in cc["rows"]]}, with_month=False)
     return grid
 
 
@@ -164,15 +169,34 @@ def mis_finance_sheet(company_id: uuid.UUID, db: DB, user: CurrentUser, from_dat
                       to_date: date | None = None, format: Fmt = "json"):
     """The P&L in the finance workbook's layout: RM store, production cost (WIP), finished goods cost, sales,
     P&L, net profit and GP on RM, each with a row per division and a total."""
-    authorize(db, user, company_id, Perm.report("mis-finance-sheet"))
+    return _division_sheet(db, user, company_id, "mis-finance-sheet", from_date, to_date, format)
+
+
+@router.get("/reports/mis-monthly-coolace")
+def mis_monthly_coolace(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                        to_date: date | None = None, format: Fmt = "json"):
+    """MIS Monthly (P&L) - Coolace: the Coolace MIS monthly finance sheet as its own report (its own tick)."""
+    return _division_sheet(db, user, company_id, "mis-monthly-coolace", from_date, to_date, format)
+
+
+def _division_sheet(db, user, company_id: uuid.UUID, key: str, from_date, to_date, format):
+    authorize(db, user, company_id, Perm.report(key))
     f, t = _period(from_date, to_date)
-    data = mis.finance_sheet(db, company_id, f, t)
+    settings = mis.load_settings(db, company_id)
+    # both Coolace sheets: purchases go to a division by the ledger's group under Purchase Accounts, and the
+    # purchase block has a column per such group
+    settings["_purchase_ledger_div"] = mis.purchase_ledger_divisions(db, company_id, settings)
+    data = mis.finance_sheet(db, company_id, f, t, settings=settings)
+    extra = []
+    data["purchase_ledgers"] = mis.purchase_by_ledger(db, company_id, f, t, settings)
+    extra = [data["purchase_ledgers"]]
     data["rows"] = [{"block": b["title"], "month": r.get("month"), "category": r["category"],
+                     **({"division": r.get("division")} if b in extra else {}),
                      **dict(zip(b["columns"], r["values"])), **({"%": r.get("pct")} if b.get("pct") else {})}
-                    for b in data["blocks"] + [data["purchase"]] for r in b["rows"]]
+                    for b in data["blocks"] + [data["purchase"]] + extra for r in b["rows"]]
     if format != "xlsx":
-        return _respond(db, user, company_id, "mis-finance-sheet", data, format)
-    return _xlsx(db, user, company_id, "mis-finance-sheet", _sheet_grid(data), [11, 20, 18, 18, 18, 18, 18, 10],
+        return _respond(db, user, company_id, key, data, format)
+    return _xlsx(db, user, company_id, key, _sheet_grid(data), [11, 28, 18, 18, 18, 18, 18, 10],
                  f"Monthly P&L {data['period']}", len(data["rows"]))
 
 

@@ -7,6 +7,7 @@ from decimal import Decimal
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from sqlalchemy import func, or_, select
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, actor_of, authorize
 from app.core.security import Perm, PERM_ACTION, VT_ACTIONS, has_perm, readable_types, type_allows, voucher_rights_for
@@ -36,8 +37,11 @@ def _out(db, v: Voucher) -> VoucherOut:
     last = db.scalar(select(SyncOutbox).where(SyncOutbox.entity_id == v.id).order_by(SyncOutbox.created_at.desc()).limit(1))
     if last and last.last_error:
         tally = {**(tally or {}), "last_error": last.last_error, "error_code": last.error_code}
-    return VoucherOut(**{k: getattr(v, k) for k in VoucherOut.model_fields if k not in ("doc", "tally", "item_groups")},
-                      doc=engine.to_doc(v), tally=tally, item_groups=_item_groups(db, v))
+    from app.reports.analysis import voucher_line_costs
+    return VoucherOut(**{k: getattr(v, k) for k in VoucherOut.model_fields
+                         if k not in ("doc", "tally", "item_groups", "fifo_costs")},
+                      doc=engine.to_doc(v), tally=tally, item_groups=_item_groups(db, v),
+                      fifo_costs=voucher_line_costs(db, v) if v.inventory_lines else None)
 
 
 def _item_groups(db, v: Voucher) -> dict:
@@ -95,12 +99,30 @@ def list_vouchers(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: d
         like = f"%{q}%"
         stmt = stmt.where(or_(Voucher.voucher_number.ilike(like), Voucher.narration.ilike(like), Ledger.name.ilike(like),
                               Voucher.reference_no.ilike(like)))
-    stmt = stmt.order_by(Voucher.voucher_date.desc(), Voucher.created_at.desc()).limit(min(limit, 1000)).offset(offset)
-    return [VoucherSummary(id=v.id, voucher_type=v.voucher_type.name, voucher_number=v.voucher_number,
-                           date=v.voucher_date, party_ledger=v.party_ledger.name if v.party_ledger else None,
-                           narration=v.narration, amount=engine.voucher_total(v), status=v.status,
-                           sync_status=v.sync_status, source_system=v.source_system, version=v.version)
-            for v in db.scalars(stmt)]
+    stmt = (stmt.order_by(Voucher.voucher_date.desc(), Voucher.created_at.desc()).limit(min(limit, 1000)).offset(offset)
+            .options(selectinload(Voucher.inventory_lines)))
+    return [_summary(v) for v in db.scalars(stmt)]
+
+
+def _summary(v: Voucher) -> VoucherSummary:
+    """A voucher in the list. One with no ledger entries (manufacturing / stock journal, delivery note ...) has
+    no accounting amount: its amount is the value of the stock it brought in (what was made), else of what
+    it moved, and it shows that item with its quantity and rate."""
+    amount = engine.voucher_total(v)
+    lines = list(v.inventory_lines)
+    main = None
+    if lines and not any(e.amount for e in v.entries):
+        made = [ln for ln in lines if ln.quantity > 0 or (ln.quantity == 0 and ln.inward)]
+        main = made[0] if made else lines[0]
+        amount = sum((abs(ln.amount) for ln in (made or lines)), Decimal(0))
+    return VoucherSummary(id=v.id, voucher_type=v.voucher_type.name, voucher_number=v.voucher_number,
+                          date=v.voucher_date, reference_no=v.reference_no, reference_date=v.reference_date,
+                          party_ledger=v.party_ledger.name if v.party_ledger else None,
+                          narration=v.narration, amount=amount, status=v.status,
+                          sync_status=v.sync_status, source_system=v.source_system, version=v.version,
+                          item=main.stock_item.name if main else None,
+                          quantity=abs(main.quantity) if main else None, unit=main.unit if main else None,
+                          rate=main.rate if main else None, items=len(lines) if main else None)
 
 
 @router.get("/companies/{company_id}/vouchers/count")

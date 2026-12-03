@@ -537,7 +537,8 @@ def _is_tax_ledger(ledger, groups: dict) -> bool:
     return bool(g) and any(name == "Duties & Taxes" for name in g["path"])
 
 
-def register(db: Session, company_id: uuid.UUID, base_type: str, from_date: date, to_date: date) -> dict:
+def register(db: Session, company_id: uuid.UUID, base_type: str, from_date: date, to_date: date,
+             items: bool = False) -> dict:
     """Like Tally's Sales/Purchase Register: each voucher at its invoice value (the party's amount), with its
     GST. Proforma invoices, quotations and estimates are memos there, so they are left out here too."""
     from app.reports.analysis import MEMO_TYPE
@@ -555,8 +556,33 @@ def register(db: Session, company_id: uuid.UUID, base_type: str, from_date: date
         tax = sum((abs(e.amount) for e in v.entries if _is_tax_ledger(e.ledger, groups)), ZERO)
         total += amount
         tax_total += tax
-        rows.append({"id": str(v.id), "date": str(v.voucher_date), "voucher_number": v.voucher_number,
-                     "voucher_type": v.voucher_type.name, "party": v.party_ledger.name if v.party_ledger else None,
-                     "gstin": v.party_ledger.gstin if v.party_ledger else None, "amount": m(amount), "tax": m(tax)})
-    return {"base_type": base_type, "from": str(from_date), "to": str(to_date), "vouchers": rows, "total": m(total),
-            "tax_total": m(tax_total), "not_included": [{"voucher_type": k, "vouchers": n} for k, n in sorted(left_out.items())]}
+        row = {"id": str(v.id), "date": str(v.voucher_date), "voucher_number": v.voucher_number,
+               "voucher_type": v.voucher_type.name, "reference_no": v.reference_no,
+               "reference_date": str(v.reference_date) if v.reference_date else None,
+               "party": v.party_ledger.name if v.party_ledger else None,
+               "gstin": v.party_ledger.gstin if v.party_ledger else None,
+               "taxable_value": m(amount - tax), "tax": m(tax), "amount": m(amount)}
+        if items:      # Expand item-wise: each stock line of the voucher
+            row["items"] = [{"item": ln.stock_item.name, "quantity": _qty_text(abs(ln.quantity)), "unit": ln.unit,
+                             "alt_quantity": _qty_text(abs(ln.alt_quantity)) if ln.alt_quantity is not None and ln.alt_unit else None,
+                             "alt_unit": ln.alt_unit if ln.alt_quantity is not None else None,
+                             "rate": _qty_text(ln.rate), "amount": m(abs(ln.amount)), "godown": ln.godown}
+                            for ln in v.inventory_lines]
+        rows.append(row)
+    out = {"base_type": base_type, "from": str(from_date), "to": str(to_date), "vouchers": rows, "total": m(total),
+           "tax_total": m(tax_total), "taxable_total": m(total - tax_total), "not_included": [{"voucher_type": k, "vouchers": n} for k, n in sorted(left_out.items())]}
+    if items:      # flat, for CSV / Excel: a row per item (a voucher without items: one row)
+        heads = ("date", "voucher_type", "voucher_number", "reference_no", "reference_date", "party", "gstin")
+        out["rows"] = [{**{k: r[k] for k in heads},
+                        "item": i["item"] if i else None, "quantity": i["quantity"] if i else None,
+                        "unit": i["unit"] if i else None, "alt_quantity": i["alt_quantity"] if i else None,
+                        "alt_unit": i["alt_unit"] if i else None, "rate": i["rate"] if i else None,
+                        "item_amount": i["amount"] if i else None,
+                        "taxable_value": r["taxable_value"] if n == 0 else None, "tax": r["tax"] if n == 0 else None,
+                        "invoice_amount": r["amount"] if n == 0 else None}
+                       for r in rows for n, i in enumerate(r["items"] or [None])]
+    return out
+
+
+def _qty_text(x: Decimal) -> str:
+    return format(x.normalize(), "f") if x else "0"

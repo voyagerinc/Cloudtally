@@ -215,3 +215,4 @@ table.colfilter tfoot tr.total td { border-top: 2px solid var(--line); font-weig
 .tablewrap.full thead th { position: sticky; top: 0; background: var(--panel); z-index: 2; }
 .tablewrap.full thead tr.filters th { top: 30px; }
 .tablewrap.full tfoot td { position: sticky; bottom: 0; z-index: 2; }
+td.neg { color: var(--bad); }

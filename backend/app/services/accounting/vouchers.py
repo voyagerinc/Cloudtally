@@ -272,12 +272,17 @@ def _next_number(db: Session, vt: VoucherType, fy_id) -> str:
             return number
 
 
+MAX_SERIES_NUMBER = 1_000_000_000      # the next-number counter holds up to 2,147,483,647
+
+
 def _note_external_number(vt: VoucherType, number: str) -> None:
     """Keep ERP auto-numbering ahead of numbers entered in Tally for the same series."""
     if vt.numbering != "auto" or not number.startswith(vt.prefix) or not number.endswith(vt.suffix):
         return
     core = number[len(vt.prefix):len(number) - len(vt.suffix) if vt.suffix else None]
-    if core.isdigit() and int(core) >= vt.next_number:
+    # a number this large is not a running number of the series (e.g. a supplier's 12-digit invoice number used
+    # as the voucher number): it is kept as it is, and the software's own numbering is not moved to it
+    if core.isdigit() and vt.next_number <= int(core) < MAX_SERIES_NUMBER:
         vt.next_number = int(core) + 1
 
 

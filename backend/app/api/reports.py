@@ -21,10 +21,10 @@ router = APIRouter(prefix="/reports", tags=["reports"])
 # Which list inside each report becomes the CSV rows.
 CSV_ROWS = {
     "trial-balance": "lines", "day-book": "vouchers", "ledger": "lines", "stock-summary": "items",
-    "outstanding": "bills", "register": "vouchers", "ledger-balances": None, "stock-item": "lines",
+    "outstanding": "bills", "register": "vouchers", "register-items": "rows", "ledger-balances": None, "stock-item": "lines",
     "sales-analysis": "rows", "purchase-analysis": "rows", "sales-rm-cost": "rows", "fifo-costing": "items", "fifo-monthly": "rows", "godown-summary": "rows",
-    "sales-fifo-cost": "rows", "sales-group-wise": "rows", "sales-group-units": "rows", "sales-item-units": "rows", "stock-journal": "rows", "material-transfer-wip": "rows",
-    "material-transfer-wip-main": "rows", "wo-manufacturing": "rows",
+    "sales-fifo-cost": "rows", "sales-group-wise": "rows", "sales-group-units": "rows", "sales-item-units": "rows", "item-ledger": "rows", "purchase-item-wise": "rows", "stock-journal": "rows", "material-transfer-wip": "rows",
+    "material-transfer-wip-main": "rows", "wo-manufacturing": "rows", "fg-consumption": "rows", "mfg-vouchers": "rows", "fg-store": "rows",
     "gstr1": "rows", "gstr2": "rows", "hsn-summary": "rows", "einvoice": "rows", "eway-bill": "rows", "outstanding-monthly": "rows", "custom-fields": "rows", "cash-flow": "rows", "funds-flow": "rows",
 }
 
@@ -78,6 +78,10 @@ XLSX_LABELS = {"sales-fifo-cost": {"cost": "FIFO cost"}, "sales-rm-cost": {"cost
                                      "cost_alt_rate": "FIFO cost rate (alternate unit)", "cost": "FIFO cost",
                                      "margin": "Gross profit", "margin_pct": "Margin %"}}
 XLSX_LABELS["sales-item-units"] = XLSX_LABELS["sales-group-units"]
+XLSX_LABELS["purchase-item-wise"] = {"stock_item": "Stock item", "stock_group": "Stock group", "parent_group": "Parent group",
+                              "quantity": "Qty (main unit)", "unit": "Main unit", "rate": "Purchase rate (main unit)",
+                              "alt_quantity": "Qty (alternate unit)", "alt_unit": "Alternate unit",
+                              "alt_rate": "Purchase rate (alternate unit)", "value": "Purchase value", "tax": "Tax"}
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
@@ -315,11 +319,13 @@ def gst_refresh(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: dat
 
 @router.get("/register")
 def register(company_id: uuid.UUID, db: DB, user: CurrentUser, base_type: str = "Sales", from_date: date | None = None,
-             to_date: date | None = None, format: Fmt = "json"):
+             to_date: date | None = None, format: Fmt = "json", items: bool = False):
+    """items=true: Expand item-wise (each voucher's stock lines; CSV / Excel get a row per item)."""
     # Sales and Purchase registers can be granted one by one; the others come with "All reports".
     authorize(db, user, company_id, Perm.report(f"{base_type.lower().replace(' ', '-')}-register"))
     f, t = _default_period(db, company_id, from_date, to_date)
-    return _respond(db, user, company_id, "register", reports.register(db, company_id, base_type, f, t), format)
+    data = reports.register(db, company_id, base_type, f, t, items=items)
+    return _respond(db, user, company_id, "register-items" if items else "register", data, format)
 
 
 By = Literal["party", "date", "month", "item", "category", "stock_group", "voucher"]
@@ -407,6 +413,94 @@ def sales_group_units(company_id: uuid.UUID, db: DB, user: CurrentUser, from_dat
     data = analysis.group_wise(db, company_id, "sales", f, t, party=party, category=category, stock_group=stock_group,
                                voucher_types=types, include_returns=include_returns, units=True, view=view)
     return _respond(db, user, company_id, "sales-group-units", data, format)
+
+
+@router.get("/purchase-item-wise")
+def purchase_item_wise(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                       to_date: date | None = None, party: uuid.UUID | None = None, item: uuid.UUID | None = None,
+                       category: str | None = None, stock_group: uuid.UUID | None = None,
+                       voucher_types: str | None = None, include_returns: bool = True, format: Fmt = "json"):
+    """Purchases item by item: stock group and parent group, quantity and purchase rate in the main and the
+    alternate unit, purchase value and tax (purchase returns / debit notes deducted unless include_returns=false)."""
+    authorize(db, user, company_id, Perm.report("purchase-item-wise"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    types = [x.strip() for x in voucher_types.split(",") if x.strip()] if voucher_types else None
+    data = analysis.group_wise(db, company_id, "purchase", f, t, party=party, item=item, category=category,
+                               stock_group=stock_group, voucher_types=types, include_returns=include_returns,
+                               cost=None, units=True, view="item")
+    return _respond(db, user, company_id, "purchase-item-wise", data, format)
+
+
+@router.get("/item-ledger")
+def item_ledger(company_id: uuid.UUID, item: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                to_date: date | None = None, format: Fmt = "json"):
+    """A stock item's movements with the closing quantity and FIFO value after each voucher."""
+    authorize(db, user, company_id, Perm.report("item-ledger"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    try:
+        data = analysis.item_ledger(db, company_id, item, f, t)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    data["tally"] = _stored_closing(db, item)
+    return _respond(db, user, company_id, "item-ledger", data, format)
+
+
+@router.get("/item-ledger/tally-closing")
+def item_ledger_tally_closing(company_id: uuid.UUID, item: uuid.UUID, db: DB, user: CurrentUser,
+                              from_date: date | None = None, to_date: date | None = None):
+    """Tally's own closing quantity, rate and value of the item on the report's end date (its costing method,
+    e.g. Avg. Cost). Asked when someone clicks for it: one request for this one item."""
+    authorize(db, user, company_id, Perm.report("item-ledger"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    return _tally_closing(db, company_id, item, f, t)
+
+
+def _stored_closing(db, item_id: uuid.UUID) -> dict:
+    """Tally's closing figures read with the item at the last pull (Tally's own date, not the report's)."""
+    from app.models import StockItem
+    from app.services.canonical import m
+    it = db.get(StockItem, item_id)
+    return {"source": "master", "as_of": str(it.updated_at.date()) if it.updated_at else None,
+            "method": it.valuation_method,
+            "closing_qty": str(it.closing_qty) if it.closing_qty is not None else None,
+            "closing_rate": m(it.closing_rate) if it.closing_rate is not None else None,
+            "closing_value": m(it.closing_value) if it.closing_value is not None else None}
+
+
+def _tally_closing(db, company_id: uuid.UUID, item_id: uuid.UUID, f: date, t: date) -> dict:
+    """Tally's own closing rate of the item on the report's end date (asked live: one small request), or,
+    when Tally is closed, busy or a sync is running, the one read with the masters at the last pull."""
+    from app.models import StockItem, SyncProgress, TallyConnector
+    from app.models.base import utcnow
+    from app.services.sync import common, progress
+    from app.services.canonical import m
+    it = db.get(StockItem, item_id)
+    if it is None or it.company_id != company_id:
+        raise HTTPException(404, "Stock item not found")
+    stored = _stored_closing(db, item_id)
+    conn = db.get(TallyConnector, company_id)
+    row = db.get(SyncProgress, company_id)
+    if conn is None or (row and progress.is_running(row.data)):
+        return {**stored, "note": "a pull / push is running; Tally was not asked" if conn else "no Tally connector"}
+    client = common.client_for(conn)
+    client.timeout = 20
+    try:
+        live = client.stock_item_closing(it.name, f, t)
+    except Exception as exc:      # Tally closed, busy or refusing: the figure read with the masters
+        if getattr(exc, "code", None) == "connectivity":
+            note = "Tally is closed or busy (it did not answer in 20 s); try again in a minute"
+        else:
+            note = f"Tally: {getattr(exc, 'message', None) or type(exc).__name__}"
+        return {**stored, "note": note}
+    finally:
+        client.close()
+    if live is None:
+        return {**stored, "note": "Tally did not return this item"}
+    return {"source": "tally", "as_of": str(t), "method": it.valuation_method,
+            "closing_qty": format(live["closing_qty"].normalize(), "f"),
+            "closing_rate": m(live["closing_rate"]) if live["closing_rate"] is not None else None,
+            "closing_value": m(live["closing_value"]) if live["closing_value"] is not None else None,
+            "checked_at": utcnow().isoformat()}
 
 
 @router.get("/sales-item-units")
@@ -612,6 +706,95 @@ def wo_grid(data: dict) -> list[list]:
     return grid
 
 
+@router.get("/fg-consumption")
+def fg_consumption(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                   to_date: date | None = None, basis: str = "sold", level: str = "main",
+                   item: uuid.UUID | None = None, stock_group: uuid.UUID | None = None, format: Fmt = "json"):
+    """Finished goods-wise consumption by stock group, worked back from the manufacturing vouchers: each
+    finished good's consumption per unit x the quantity sold (basis=sold) or what its manufacturing vouchers
+    in the period consumed (basis=produced). level: main (main stock group) or group (own stock group)."""
+    authorize(db, user, company_id, Perm.report("fg-consumption"))
+    if basis not in ("sold", "produced", "store", "movement") or level not in ("main", "group"):
+        raise HTTPException(422, "basis must be sold, produced, store or movement, level main or group")
+    f, t = _default_period(db, company_id, from_date, to_date)
+    data = analysis.fg_consumption(db, company_id, f, t, basis=basis, level=level, item=item, stock_group=stock_group)
+    if basis == "movement":     # RM by stock group: manufacturing consumption and the FG store's movement
+        data["groups"] = data["rows"]
+        data["rows"] = [{"stock group": r["group"], "RM consumed in manufacturing vouchers": r["consumed"],
+                         "FG store opening": r["opening"], "FG store inward": r["inward"],
+                         "FG outward": r["outward"], "FG store closing": r["closing"]}
+                        for r in data["groups"] + [{"group": "Total", **data["total"]}]]
+        return _respond(db, user, company_id, "fg-consumption", data, format)
+    data["items"] = data["rows"]
+    value_label = {"sold": "Sales value", "produced": "Value made", "store": "Stock value"}[basis]
+    data["rows"] = [{"stock_item": r["stock_item"], "stock_group": r["stock_group"], "parent_group": r["parent_group"],
+                     value_label: r["sale_value"],
+                     "recipe": "this period" if r["recipe"] == "period" else "earlier vouchers",
+                     **{g: (r["groups"].get(g) or {}).get("value") for g in data["columns"]},
+                     "total consumption": r["value"], f"consumption % of {value_label.lower()}": r["pct"]}
+                    for r in data["items"]]
+    return _respond(db, user, company_id, "fg-consumption", data, format)
+
+
+FG_STORE_LABELS = {"stock_item": "Stock item", "stock_group": "Stock group", "parent_group": "Parent group", "unit": "Unit",
+                   "opening_qty": "Opening qty", "opening_value": "Opening value",
+                   "made_qty": "Inward from manufacturing qty", "made_value": "Inward from manufacturing value",
+                   "return_qty": "Sales return qty", "return_value": "Sales return value",
+                   "other_in_qty": "Other inward qty", "other_in_value": "Other inward value",
+                   "in_qty": "Total inward qty", "in_value": "Total inward value",
+                   "sales_qty": "Outward on sales invoices qty", "sales_cost": "Outward on sales invoices cost (FIFO)",
+                   "sales_value": "Sales invoice value", "other_out_qty": "Other outward qty",
+                   "other_out_cost": "Other outward cost (FIFO)", "out_qty": "Total outward qty", "out_cost": "Total outward cost (FIFO)",
+                   "closing_qty": "Closing qty", "closing_rate": "Closing rate", "closing_value": "Closing value"}
+
+
+@router.get("/fg-store")
+def fg_store(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+             to_date: date | None = None, store: str | None = None, item: uuid.UUID | None = None,
+             stock_group: uuid.UUID | None = None, format: Fmt = "json"):
+    """The finished goods store item by item: stock group, opening, inward, outward on sales invoices (with
+    the invoice value) and other outward, and closing, quantity and value. store: one FG store (default all)."""
+    authorize(db, user, company_id, Perm.report("fg-store"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    data = analysis.fg_store(db, company_id, f, t, store=store or None, item=item, stock_group=stock_group)
+    data["items"] = data["rows"]
+    if format in ("csv", "xlsx"):
+        data["rows"] = [{FG_STORE_LABELS[k]: r[k] for k in FG_STORE_LABELS} for r in data["items"]]
+    return _respond(db, user, company_id, "fg-store", data, format)
+
+
+@router.get("/mfg-vouchers")
+def mfg_vouchers(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                 to_date: date | None = None, level: str = "main", item: uuid.UUID | None = None,
+                 stock_group: uuid.UUID | None = None, format: Fmt = "json"):
+    """Every manufacturing voucher of any type: voucher number, finished good made and what was consumed for
+    it by the consumed items' main stock group (level=main) or stock group (level=group), with values."""
+    authorize(db, user, company_id, Perm.report("mfg-vouchers"))
+    if level not in ("main", "group"):
+        raise HTTPException(422, "level must be main or group")
+    f, t = _default_period(db, company_id, from_date, to_date)
+    data = analysis.manufacturing_vouchers(db, company_id, f, t, level=level, item=item, stock_group=stock_group)
+    data["rows"] = [{"date": r["date"], "voucher type": r["voucher_type"], "voucher number": r["voucher_number"] or "",
+                     "FG item": r["stock_item"], "FG stock group": r["stock_group"], "FG main group": r["parent_group"],
+                     "quantity": r["quantity"], "unit": r["unit"],
+                     **{g: r["groups"].get(g) for g in data["columns"]},
+                     "total consumption": r["value"], "consumption per unit": r["rate"], "value made": r["made_value"],
+                     f"FG stock qty on {t}": r["fg_stock_qty"], f"FG stock value on {t} (FIFO)": r["fg_stock_value"]}
+                    for r in data["items"]]
+    return _respond(db, user, company_id, "mfg-vouchers", data, format)
+
+
+@router.get("/fg-consumption/vouchers")
+def fg_consumption_vouchers(company_id: uuid.UUID, item: uuid.UUID, db: DB, user: CurrentUser,
+                            from_date: date | None = None, to_date: date | None = None):
+    """The manufacturing vouchers that made a finished good in the period, with what each consumed."""
+    authorize(db, user, company_id, Perm.report("fg-consumption"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    data = analysis.stock_journal_register(db, company_id, f, t, voucher_type="all", item=item)
+    data["vouchers"] = [v for v in data["vouchers"] if any(x["item_id"] == str(item) for x in v["in"]) and v["out"]]
+    return data
+
+
 @router.get("/wo-manufacturing")
 def wo_manufacturing(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
                      to_date: date | None = None, item: uuid.UUID | None = None, stock_group: uuid.UUID | None = None,
@@ -680,7 +863,7 @@ def report_filters(company_id: uuid.UUID, db: DB, user: CurrentUser):
     from app.core.security import has_perm
     from app.models import Ledger, StockGroup, StockItem, Voucher
     allowed = [k for k in ("sales-analysis", "purchase-analysis", "fifo-costing", "fifo-monthly", "godown-summary", "sales-rm-cost", "sales-fifo-cost",
-                              "sales-group-wise", "sales-group-units", "sales-item-units")
+                              "sales-group-wise", "sales-group-units", "sales-item-units", "purchase-item-wise")
                if has_perm(db, user, company_id, Perm.report(k))]
     authorize(db, user, company_id, Perm.report(allowed[0] if allowed else "sales-analysis"))
     parties = db.execute(select(Ledger.id, Ledger.name).where(

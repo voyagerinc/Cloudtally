@@ -112,6 +112,8 @@ class VoucherOut(BaseModel):
     updated_at: datetime
     posted_at: datetime | None
     doc: dict
+    # FIFO cost of each stock line (in the doc's inventory order): {"cost", "rate"} for stock consumed / issued
+    fifo_costs: list | None = None
     tally: dict | None = None
     item_groups: dict[str, str | None] = {}   # stock item name -> its stock group
 
@@ -121,9 +123,17 @@ class VoucherSummary(BaseModel):
     voucher_type: str
     voucher_number: str
     date: date
+    reference_no: str | None = None       # e.g. the supplier's invoice no. on a purchase
+    reference_date: date | None = None
     party_ledger: str | None
     narration: str | None
     amount: Decimal
+    # stock-only vouchers (manufacturing / stock journals, delivery notes ...): the item made or moved
+    item: str | None = None
+    quantity: Decimal | None = None
+    unit: str | None = None
+    rate: Decimal | None = None
+    items: int | None = None
     status: str
     sync_status: str
     source_system: str

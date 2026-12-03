@@ -1556,3 +1556,20 @@ def test_pull_and_push_are_separate_with_their_own_rights_times_history_and_pend
     finally:
         auto_sync.paused = paused
     assert db.scalar(select(func.count()).select_from(SyncRun)) == 2       # nothing moved automatically
+
+
+def test_a_voucher_numbered_with_a_long_supplier_invoice_number_is_saved(db, company):
+    """A purchase numbered 659000042095 in Tally (the supplier's invoice no.) used to fail: the software tried
+    to move its own numbering to it. It is saved, and the numbering stays where it was."""
+    from app.models import VoucherType
+    vt = db.scalar(select(VoucherType).where(VoucherType.company_id == company.id, VoucherType.name == "Payment"))
+    vt.numbering, before = "auto", vt.next_number
+    db.commit()
+    v = engine.create_voucher(db, company, {**PAYMENT, "voucher_number": "659000042095"}, USER, action="post", source="tally")
+    db.commit()
+    db.refresh(vt)
+    assert v.voucher_number == "659000042095" and vt.next_number == before
+    engine.create_voucher(db, company, {**PAYMENT, "voucher_number": str(before + 5)}, USER, action="post", source="tally")
+    db.commit()
+    db.refresh(vt)
+    assert vt.next_number == before + 6                 # an ordinary number from Tally still moves it on

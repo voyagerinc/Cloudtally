@@ -379,3 +379,320 @@ def test_item_wise_sales_with_fifo_cost_in_main_and_alternate_unit_is_its_own_re
     assert api.get(f"/api/v1/reports/sales-item-units?{base}&format=xlsx", headers=h).content[:2] == b"PK"
     keys = {p["key"] for g in api.get("/api/v1/permissions", headers=h).json()["groups"] for p in g["permissions"]}
     assert "report.sales-item-units" in keys
+
+
+def test_purchase_item_wise_report_in_main_and_alternate_unit(db, books):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User
+    from app.core.security import hash_key
+    db.add(User(username="pi-boss", api_key_hash=hash_key("k-pi"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-pi"}
+    base = f"company_id={books.id}&from_date={SPAN[0]}&to_date={SPAN[1]}"
+    r = api.get(f"/api/v1/reports/purchase-item-wise?{base}", headers=h).json()
+    bought = analysis.trade_analysis(db, books.id, "purchase", *SPAN, by="item")
+    assert r["side"] == "purchase" and r["view"] == "item" and r["total"]["value"] == bought["total"]["value"]
+    assert sorted(x["stock_item"] for x in r["rows"]) == sorted(x["name"] for x in bought["rows"])
+    row = r["rows"][0]
+    assert {"stock_group", "parent_group", "quantity", "rate", "alt_quantity", "alt_rate", "value", "tax"} <= set(row)
+    assert "cost" not in row                                   # a purchase has no FIFO cost column
+    assert api.get(f"/api/v1/reports/purchase-item-wise?{base}&format=xlsx", headers=h).content[:2] == b"PK"
+    keys = {p["key"] for g in api.get("/api/v1/permissions", headers=h).json()["groups"] for p in g["permissions"]}
+    assert "report.purchase-item-wise" in keys
+
+
+def test_purchase_and_sales_register_expand_item_wise(db, books):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User
+    from app.core.security import hash_key
+    db.add(User(username="rg-boss", api_key_hash=hash_key("k-rg"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-rg"}
+    for base in ("Purchase", "Sales"):
+        url = f"/api/v1/reports/register?company_id={books.id}&from_date={SPAN[0]}&to_date={SPAN[1]}&base_type={base}"
+        plain, items = api.get(url, headers=h).json(), api.get(url + "&items=true", headers=h).json()
+        assert plain["total"] == items["total"] and len(plain["vouchers"]) == len(items["vouchers"])
+        from decimal import Decimal as D
+        assert all(D(v["taxable_value"]) + D(v["tax"]) == D(v["amount"]) for v in plain["vouchers"])
+        assert D(plain["taxable_total"]) + D(plain["tax_total"]) == D(plain["total"])
+        assert "items" not in plain["vouchers"][0]
+        lines = [i for v in items["vouchers"] for i in v["items"]]
+        assert lines and {"item", "quantity", "unit", "alt_quantity", "rate", "amount"} <= set(lines[0])
+        assert len(items["rows"]) == sum(max(1, len(v["items"])) for v in items["vouchers"])     # a row per item
+        x = api.get(url + "&items=true&format=xlsx", headers=h)
+        assert x.status_code == 200 and x.content[:2] == b"PK"
+
+
+def test_stock_item_ledger_shows_each_movement_with_closing_qty_and_fifo_value(db, books):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User
+    from app.core.security import hash_key
+    from sqlalchemy import select as sel
+    item = db.scalar(sel(StockItem).where(StockItem.company_id == books.id, StockItem.name == "Component A"))
+    led = analysis.item_ledger(db, books.id, item.id, *SPAN)
+    fifo = analysis.fifo_costing(db, books.id, *SPAN, item=item.id)
+    [row] = next(v for v in fifo.values() if isinstance(v, list))
+    for k in ("opening_qty", "opening_value", "closing_qty", "closing_value", "out_cost"):
+        assert led[k] == row[k], k                                  # the same FIFO as the costing report
+    assert led["lines"] and led["lines"][-1]["closing_qty"] == led["closing_qty"]
+    assert led["lines"][-1]["closing_value"] == led["closing_value"]
+    running = Decimal(led["opening_qty"])
+    for x in led["lines"]:                                          # the closing qty runs movement by movement
+        running += Decimal(x["in_qty"] or 0) - Decimal(x["out_qty"] or 0)
+        assert Decimal(x["closing_qty"]) == running
+    db.add(User(username="il-boss", api_key_hash=hash_key("k-il"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-il"}
+    url = f"/api/v1/reports/item-ledger?company_id={books.id}&item={item.id}&from_date={SPAN[0]}&to_date={SPAN[1]}"
+    assert api.get(url, headers=h).json()["closing_value"] == led["closing_value"]
+    assert api.get(url + "&format=xlsx", headers=h).content[:2] == b"PK"
+    assert api.get(url.replace(str(item.id), "00000000-0000-0000-0000-000000000000"), headers=h).status_code == 404
+
+
+def test_item_ledger_gets_tallys_closing_rate_only_when_asked(db, books, tc, mock):
+    """The Stock item ledger shows Tally's closing rate as read with the item; Tally is asked for its rate on
+    the report's date only when someone clicks for it, with one request for that one item."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User
+    from app.core.security import hash_key
+    from sqlalchemy import select as sel
+    item = db.scalar(sel(StockItem).where(StockItem.company_id == books.id, StockItem.name == "Component A"))
+    item.closing_qty, item.closing_rate, item.closing_value = Decimal("5"), Decimal("101.5"), Decimal("507.50")
+    db.commit()
+    if "Component A" not in tc.items:
+        tc.add_item("Component A")
+    tc.item_closing["Component A"] = ("12", "98.25", "1179.00")
+    db.add(User(username="tr-boss", api_key_hash=hash_key("k-tr"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-tr"}
+    q = f"company_id={books.id}&item={item.id}&from_date={SPAN[0]}&to_date={SPAN[1]}"
+    asked = len(mock.object_requests)
+    r = api.get(f"/api/v1/reports/item-ledger?{q}", headers=h).json()
+    assert r["tally"]["source"] == "master" and r["tally"]["closing_rate"] == "101.50"
+    assert len(mock.object_requests) == asked                     # opening the report does not ask Tally
+    t = api.get(f"/api/v1/reports/item-ledger/tally-closing?{q}", headers=h).json()
+    assert (t["source"], t["closing_qty"], t["closing_rate"], t["closing_value"]) == ("tally", "12", "98.25", "1179.00")
+    assert mock.object_requests[asked:] == [("Component A", SPAN[1].strftime("%Y%m%d"))]   # one item, on the report's date
+    del tc.items["Component A"]                                  # Tally does not have it: the figure read with the item
+    t = api.get(f"/api/v1/reports/item-ledger/tally-closing?{q}", headers=h).json()
+    assert t["source"] == "master" and t["closing_rate"] == "101.50" and t["note"].startswith("Tally")
+
+
+def test_voucher_shows_fifo_cost_of_stock_consumed_or_issued(db, books):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User, Voucher as V, VoucherInventoryLine as L
+    from app.core.security import hash_key
+    from sqlalchemy import select as sel
+    db.add(User(username="vf-boss", api_key_hash=hash_key("k-vf"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-vf"}
+    out_lines = db.scalars(sel(L).join(V).where(V.company_id == books.id, L.quantity < 0)).all()
+    assert out_lines
+    seen = 0
+    for ln in out_lines:
+        r = api.get(f"/api/v1/vouchers/{ln.voucher_id}", headers=h).json()
+        v = db.get(V, ln.voucher_id)
+        n = [x.id for x in v.inventory_lines].index(ln.id)
+        cost = r["fifo_costs"][n]
+        assert cost is not None and Decimal(cost["cost"]) > 0
+        assert Decimal(cost["rate"]) == (Decimal(cost["cost"]) / abs(ln.quantity)).quantize(Decimal("0.01"))
+        seen += 1
+    # the costs agree with the FIFO costing report's cost of what went out
+    total_out = sum((Decimal(c["cost"]) for vid in {ln.voucher_id for ln in out_lines}
+                     for c in api.get(f"/api/v1/vouchers/{vid}", headers=h).json()["fifo_costs"] if c and not c.get("made")), Decimal(0))
+    fifo = analysis.fifo_costing(db, books.id, *SPAN)
+    rows = next(v for v in fifo.values() if isinstance(v, list))
+    assert total_out == sum((Decimal(x["out_cost"]) for x in rows), Decimal(0))
+    from app.models import VoucherType as VT
+    for ln in db.scalars(sel(L).join(V).join(VT, VT.id == V.voucher_type_id)
+                         .where(V.company_id == books.id, L.quantity > 0)).all():
+        v = db.get(V, ln.voucher_id)
+        costs = api.get(f"/api/v1/vouchers/{v.id}", headers=h).json()["fifo_costs"]
+        mine = costs[[x.id for x in v.inventory_lines].index(ln.id)]
+        if v.voucher_type.base_type in ("Stock Journal", "Manufacturing Journal"):
+            # what was made costs what was consumed: its manufacturing rate at FIFO
+            used = sum((Decimal(c["cost"]) for c in costs if c and not c.get("made")), Decimal(0))
+            made = sum((Decimal(c["cost"]) for c in costs if c and c.get("made")), Decimal(0))
+            assert mine["made"] and made == used and Decimal(mine["rate"]) > 0
+        else:
+            assert mine is None                                 # bought / received: no FIFO cost of its own
+
+
+def test_voucher_list_shows_item_qty_rate_and_value_of_a_manufacturing_journal(db, books):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.models import User
+    from app.core.security import hash_key
+    db.add(User(username="vl-boss", api_key_hash=hash_key("k-vl"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-vl"}
+    rows = api.get(f"/api/v1/companies/{books.id}/vouchers?limit=50", headers=h).json()
+    mj = next(r for r in rows if r["voucher_number"] == "MJ-1")         # 4 components -> 2 coolers, no ledgers
+    assert (mj["item"], Decimal(mj["quantity"]), mj["unit"], Decimal(mj["rate"]), Decimal(mj["amount"]), mj["items"]) == \
+        ("Finished Cooler", Decimal(2), "Nos", Decimal(200), Decimal(400), 2)
+    sale = next(r for r in rows if r["voucher_number"] == "S-1")        # an invoice keeps its accounting amount
+    assert sale["item"] is None and Decimal(sale["amount"]) == Decimal(500)
+
+
+def test_finished_goods_consumption_by_group_worked_back_from_manufacturing(db, books):
+    from app.core.security import hash_key
+    from app.models import StockGroup
+    rm = StockGroup(company_id=books.id, name="RAW MATERIAL")
+    db.add(rm)
+    db.flush()
+    sub = StockGroup(company_id=books.id, name="Copper", parent_id=rm.id)
+    db.add(sub)
+    db.flush()
+    db.query(StockItem).filter_by(company_id=books.id, name="Component A").one().group_id = sub.id
+    db.commit()
+    # sold 1 cooler; its voucher made 2 from 4 components worth 400: 200 per cooler, reverse calculated for the 1 sold
+    r = analysis.fg_consumption(db, books.id, *SPAN, basis="sold", level="main")
+    row = r["rows"][0]
+    assert (row["stock_item"], row["quantity"], row["made_quantity"], row["recipe"]) == ("Finished Cooler", "1", "2", "period")
+    assert row["groups"] == {"RAW MATERIAL": {"value": "200.00", "quantity": "2", "unit": "Nos"}}
+    assert (row["value"], row["rate"], r["columns"]) == ("200.00", "200.00", ["RAW MATERIAL"])
+    assert (row["sale_value"], row["pct"], r["total"]["pct"]) == ("500.00", "40.00", "40.00")   # 200 of a 500 sale
+    # what was made: the 2 coolers and the whole 400 consumed; by the consumed item's own stock group
+    made = analysis.fg_consumption(db, books.id, *SPAN, basis="produced", level="group")
+    assert made["rows"][0]["quantity"] == "2" and made["rows"][0]["groups"]["Copper"]["value"] == "400.00"
+    assert made["rows"][0]["sale_value"] == "400.00"                                   # the value made, as on the voucher
+    # the finished goods store: the 2 coolers were made into "Finished Goods" (the sale left from Main Location)
+    from app.models import Voucher as V, VoucherInventoryLine as L
+    mj = db.query(L).join(V).filter(V.company_id == books.id, V.voucher_number == "MJ-1", L.quantity > 0).one()
+    mj.godown = "Finished Goods"
+    db.commit()
+    st = analysis.fg_consumption(db, books.id, date(2026, 4, 1), date(2026, 6, 30), basis="store", level="main")
+    assert st["stores"] == ["Finished Goods"] and st["rows"][0]["quantity"] == "2"
+    assert (st["rows"][0]["sale_value"], st["rows"][0]["groups"]["RAW MATERIAL"]["value"]) == ("400.00", "400.00")
+    # a later period with no manufacturing: the recipe comes from the earlier voucher
+    engine.create_voucher(db, books, {
+        "voucher_type": "Sales", "voucher_number": "S-2", "date": "2026-07-10", "party_ledger": "Acme Traders",
+        "entries": [{"ledger": "Acme Traders", "amount": "500"}, {"ledger": "Sales", "amount": "-500"}],
+        "inventory": [{"item": "Finished Cooler", "quantity": "-1", "rate": "500", "unit": "Nos", "ledger": "Sales"}]},
+        USER, action="post", source="tally")
+    db.commit()
+    later = analysis.fg_consumption(db, books.id, date(2026, 7, 1), date(2026, 7, 31))
+    assert later["rows"][0]["recipe"] == "earlier" and later["total"]["value"] == "200.00"
+
+    db.add(User(username="fgc-boss", api_key_hash=hash_key("k-fgc"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-fgc"}
+    q = f"company_id={books.id}&from_date=2026-04-01&to_date=2027-03-31"
+    j = api.get(f"/api/v1/reports/fg-consumption?{q}", headers=h).json()
+    assert j["rows"][0]["RAW MATERIAL"] == "400.00" and j["rows"][0]["Sales value"] == "1000.00"
+    assert j["rows"][0]["consumption % of sales value"] == "40.00"
+    assert api.get(f"/api/v1/reports/fg-consumption?{q}&basis=x", headers=h).status_code == 422
+    assert api.get(f"/api/v1/reports/fg-consumption?{q}&format=xlsx", headers=h).content[:2] == b"PK"
+    item = row["item_id"]
+    v = api.get(f"/api/v1/reports/fg-consumption/vouchers?{q}&item={item}", headers=h).json()["vouchers"]
+    assert [x["voucher_number"] for x in v] == ["MJ-1"]
+
+
+def test_rm_by_stock_group_manufacturing_against_the_fg_store_movement(db, books):
+    from app.core.security import hash_key
+    from app.models import StockGroup, Voucher as V, VoucherInventoryLine as L
+    rm = StockGroup(company_id=books.id, name="RAW MATERIAL")
+    db.add(rm)
+    db.flush()
+    db.query(StockItem).filter_by(company_id=books.id, name="Component A").one().group_id = rm.id
+    # the 2 coolers are made into the "Finished Goods" store, and the one sold goes out of it
+    for no, sign in (("MJ-1", 1), ("S-1", -1)):
+        ln = db.query(L).join(V).filter(V.company_id == books.id, V.voucher_number == no, L.quantity * sign > 0).one()
+        ln.godown = "Finished Goods"
+    db.commit()
+    r = analysis.fg_consumption(db, books.id, date(2026, 4, 1), date(2026, 6, 30), basis="movement", level="main")
+    assert r["stores"] == ["Finished Goods"]
+    # 400 of components consumed for 2 coolers: 200 of material each; 2 came in, 1 went out, 1 is left
+    assert r["rows"] == [{"group": "RAW MATERIAL", "consumed": "400.00", "opening": "0.00", "inward": "400.00",
+                          "outward": "200.00", "closing": "200.00"}]
+    it = r["items"][0]
+    assert (it["stock_item"], it["rm_per_unit"], it["inward_qty"], it["outward_qty"], it["closing_qty"]) == \
+        ("Finished Cooler", "200.00", "2", "1", "1")
+    assert r["fifo"]["closing"] == "200.00"
+    # the next quarter: what was left opens it
+    q2 = analysis.fg_consumption(db, books.id, date(2026, 7, 1), date(2026, 9, 30), basis="movement")
+    assert q2["rows"][0]["opening"] == "200.00" and q2["rows"][0]["consumed"] == "0.00"
+
+    db.add(User(username="mv-boss", api_key_hash=hash_key("k-mv"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-mv"}
+    q = f"company_id={books.id}&from_date=2026-04-01&to_date=2026-06-30&basis=movement"
+    j = api.get(f"/api/v1/reports/fg-consumption?{q}", headers=h).json()
+    assert j["rows"][-1]["stock group"] == "Total" and j["rows"][-1]["FG store closing"] == "200.00"
+    assert api.get(f"/api/v1/reports/fg-consumption?{q}&format=xlsx", headers=h).content[:2] == b"PK"
+
+
+def test_manufacturing_vouchers_with_the_fg_item_and_consumption_by_group(db, books):
+    from app.core.security import hash_key
+    from app.models import StockGroup
+    rm = StockGroup(company_id=books.id, name="RAW MATERIAL")
+    db.add(rm)
+    db.flush()
+    db.query(StockItem).filter_by(company_id=books.id, name="Component A").one().group_id = rm.id
+    db.commit()
+    # a production booked as a plain Stock Journal is left out; as a Manufacturing Journal it is in
+    assert analysis.manufacturing_vouchers(db, books.id, *SPAN)["items"] == []
+    from app.models import Voucher as V, VoucherType as VT
+    mj_type = VT(company_id=books.id, name="Manufacturing Journal", base_type="Stock Journal", numbering="manual",
+                 affects_accounts=False, affects_stock=True)
+    db.add(mj_type)
+    db.flush()
+    db.query(V).filter_by(company_id=books.id, voucher_number="MJ-1").one().voucher_type_id = mj_type.id
+    db.commit()
+    r = analysis.manufacturing_vouchers(db, books.id, *SPAN)
+    assert r["voucher_types"] == ["Manufacturing Journal"] and r["columns"] == ["RAW MATERIAL"]
+    row = r["items"][0]
+    assert (row["voucher_number"], row["stock_item"], row["quantity"], row["groups"], row["value"], row["rate"]) == \
+        ("MJ-1", "Finished Cooler", "2", {"RAW MATERIAL": "400.00"}, "400.00", "200.00")
+    # its stock at the period's end: 2 made, 1 sold, 1 left at 200 (FIFO)
+    assert (row["fg_stock_qty"], row["fg_stock_value"], r["total"]["fg_stock_value"]) == ("1", "200.00", "200.00")
+    # a transfer of the same item between godowns is not manufacturing
+    engine.create_voucher(db, books, {
+        "voucher_type": "Stock Journal", "voucher_number": "TR-1", "date": "2026-06-05", "entries": [],
+        "inventory": [{"item": "Component A", "quantity": "-1", "rate": "100", "amount": "100", "unit": "Nos"},
+                      {"item": "Component A", "quantity": "1", "rate": "100", "amount": "100", "unit": "Nos"}]},
+        USER, action="post", source="tally")
+    db.commit()
+    assert analysis.manufacturing_vouchers(db, books.id, *SPAN)["total"]["vouchers"] == 1
+
+    db.add(User(username="mv2-boss", api_key_hash=hash_key("k-mv2"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-mv2"}
+    q = f"company_id={books.id}&from_date=2026-04-01&to_date=2027-03-31"
+    j = api.get(f"/api/v1/reports/mfg-vouchers?{q}", headers=h).json()
+    assert j["rows"][0]["voucher number"] == "MJ-1" and j["rows"][0]["RAW MATERIAL"] == "400.00"
+    assert j["rows"][0]["FG stock value on 2027-03-31 (FIFO)"] == "200.00"
+    assert api.get(f"/api/v1/reports/mfg-vouchers?{q}&format=xlsx", headers=h).content[:2] == b"PK"
+    assert api.get(f"/api/v1/reports/mfg-vouchers?{q}&level=x", headers=h).status_code == 422
+
+
+def test_finished_goods_store_item_wise_with_sales_invoices(db, books):
+    from app.core.security import hash_key
+    from app.models import Voucher as V, VoucherInventoryLine as L
+    # the 2 coolers are made into the "Finished Goods" store and the one sold goes out of it on the invoice
+    for no, sign in (("MJ-1", 1), ("S-1", -1)):
+        ln = db.query(L).join(V).filter(V.company_id == books.id, V.voucher_number == no, L.quantity * sign > 0).one()
+        ln.godown = "Finished Goods"
+    db.commit()
+    r = analysis.fg_store(db, books.id, date(2026, 4, 1), date(2026, 6, 30))
+    assert r["stores"] == ["Finished Goods"]
+    x = r["rows"][0]
+    assert (x["stock_item"], x["opening_qty"], x["made_qty"], x["made_value"], x["in_qty"]) == ("Finished Cooler", "0", "2", "400.00", "2")
+    assert (x["sales_qty"], x["sales_cost"], x["sales_value"], x["other_out_qty"]) == ("1", "200.00", "500.00", "0")
+    assert (x["closing_qty"], x["closing_value"]) == ("1", "200.00")
+    q2 = analysis.fg_store(db, books.id, date(2026, 7, 1), date(2026, 9, 30))["rows"][0]
+    assert (q2["opening_qty"], q2["opening_value"], q2["closing_qty"]) == ("1", "200.00", "1")     # carried forward
+    assert analysis.fg_store(db, books.id, date(2026, 4, 1), date(2026, 6, 30), store="Main Location")["rows"][0]["stock_item"] == "Component A"
+
+    db.add(User(username="fs-boss", api_key_hash=hash_key("k-fs"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-fs"}
+    q = f"company_id={books.id}&from_date=2026-04-01&to_date=2026-06-30"
+    assert api.get(f"/api/v1/reports/fg-store?{q}", headers=h).json()["total"]["sales_value"] == "500.00"
+    x = api.get(f"/api/v1/reports/fg-store?{q}&format=xlsx", headers=h)
+    assert x.status_code == 200 and x.content[:2] == b"PK"

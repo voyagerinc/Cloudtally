@@ -41,6 +41,23 @@ def export_collection(collection_type: str, fetch: list[str], company: str | Non
     )
 
 
+def export_object(subtype: str, name: str, fetch: list[str], company: str | None, *, from_date=None,
+                  to_date=None) -> str:
+    """One master by name (Tally looks up just this object, unlike a filtered collection that goes through
+    every object of the type), with the fields asked for as on the dates given."""
+    static = "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+    if company:
+        static += f"<SVCURRENTCOMPANY>{X.esc(company)}</SVCURRENTCOMPANY>"
+    if from_date:
+        static += f"<SVFROMDATE>{X.tally_date(from_date)}</SVFROMDATE>"
+    if to_date:
+        static += f"<SVTODATE>{X.tally_date(to_date)}</SVTODATE>"
+    fetches = "".join(f"<FETCH>{X.esc(f)}</FETCH>" for f in fetch)
+    return ("<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Object</TYPE>"
+            f'<SUBTYPE>{X.esc(subtype)}</SUBTYPE><ID TYPE="Name">{X.esc(name)}</ID></HEADER><BODY><DESC>'
+            f"<STATICVARIABLES>{static}</STATICVARIABLES><FETCHLIST>{fetches}</FETCHLIST></DESC></BODY></ENVELOPE>")
+
+
 def export_day_book(company: str, day) -> str:
     """Tally's own Day Book for one day: full vouchers as Tally exports them, custom (TDL) fields included."""
     d = X.tally_date(day)

@@ -76,6 +76,18 @@ async def correlation(request: Request, call_next):
     return response
 
 
+@app.exception_handler(Exception)
+async def server_error(request: Request, exc: Exception):
+    """Any error the app did not expect: written to the error log with a reference the user is shown."""
+    from app.core import errorlog
+    log.exception("unhandled error on %s %s", request.method, request.url.path)
+    ref = errorlog.record(request, exc)
+    return JSONResponse(status_code=500, content={
+        "code": "server_error", "error_ref": ref,
+        "detail": f"The server could not do this ({type(exc).__name__}). Error ref {ref}: a super admin finds the "
+                  f"details under Admin > Error log."})
+
+
 @app.exception_handler(VoucherError)
 async def voucher_error(request: Request, exc: VoucherError):
     return JSONResponse(status_code=404 if exc.code == "not_found" else exc.status_code,

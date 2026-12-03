@@ -40,9 +40,10 @@ TWO_WAY_PERMS = {"voucher.create", "voucher.alter", "voucher.post", "voucher.app
 def module_of(perm: str) -> str | None:
     """The licensed module a permission belongs to (None: always available, e.g. user management)."""
     if perm in (Perm.REPORTS_READ,) or perm.startswith("report."):
-        stock = {Perm.report(k) for k in ("stock-summary", "fifo-costing", "sales-rm-cost", "sales-fifo-cost", "sales-group-wise", "sales-group-units", "sales-item-units",
+        stock = {Perm.report(k) for k in ("stock-summary", "fifo-costing", "sales-rm-cost", "sales-fifo-cost", "sales-group-wise", "sales-group-units", "sales-item-units", "purchase-item-wise", "item-ledger",
                                                    "stock-journal", "material-transfer-wip",
-                                                   "material-transfer-wip-main", "wo-manufacturing")}
+                                                   "material-transfer-wip-main", "wo-manufacturing", "fg-consumption",
+                                                   "mfg-vouchers", "fg-store")}
         return "inventory" if perm in stock else "reports"
     if perm.startswith(("voucher.", "masters.")):
         return "accounting"

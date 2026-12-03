@@ -426,3 +426,57 @@ def test_monthly_sheet_for_every_company_by_category_else_by_stock_group(db, boo
     labels = {p["key"]: p["label"] for grp in api.get("/api/v1/permissions", headers=h).json()["groups"] for p in grp["permissions"]}
     assert labels["report.mis-monthly-sheet"] == "MIS: Monthly finance sheet (P&L)"
     assert labels["report.mis-finance-sheet"] == "Coolace MIS: Monthly finance sheet (P&L)"
+
+
+def test_mis_monthly_coolace_is_the_coolace_sheet_as_its_own_report(db, books):  # noqa: F811
+    _setup(db, books)
+    db.add(User(username="mc-boss", api_key_hash=hash_key("k-mc"), is_superadmin=True))
+    db.commit()
+    api, h = TestClient(app), {"X-API-Key": "k-mc"}
+    q = f"company_id={books.id}&from_date={JUNE[0]}&to_date={JUNE[1]}"
+    mine = api.get(f"/api/v1/reports/mis-monthly-coolace?{q}", headers=h).json()
+    same = api.get(f"/api/v1/reports/mis-finance-sheet?{q}", headers=h).json()
+    assert mine["blocks"] == same["blocks"] and mine["purchase"] == same["purchase"] and mine["rows"] == same["rows"]
+    pl = mine["purchase_ledgers"]
+    assert pl["rows"][-1]["values"][-1] == same["purchase"]["rows"][-1]["values"][-1]
+    by = lambda d: {r["category"]: Decimal(r["values"][1]) for r in d["blocks"][0]["rows"]}   # RM store: purchase value  # noqa: E731
+    before = by(mine)
+
+    # a purchase ledger in a division's group under Purchase Accounts goes wholly to it, whatever its cost centre
+    masters.create_group(db, books, {"name": "PURCHASES-HYDRO", "parent": "Purchase Accounts"}, USER)
+    masters.create_ledger(db, books, {"name": "LOCAL PURCHASE HYD @18%", "group": "PURCHASES-HYDRO"}, USER)
+    db.commit()
+    engine.create_voucher(db, books, {
+        "voucher_type": "Journal", "voucher_number": "J-HYD", "date": "2026-06-20",
+        "entries": [{"ledger": "LOCAL PURCHASE HYD @18%", "amount": "500", "cost": [{"centre": "OIL COOLER", "amount": "500"}]},
+                    {"ledger": "Bharat Supplies", "amount": "-500"}]}, USER, action="post", source="tally")
+    db.commit()
+    mine = api.get(f"/api/v1/reports/mis-monthly-coolace?{q}", headers=h).json()
+    same = api.get(f"/api/v1/reports/mis-finance-sheet?{q}", headers=h).json()
+    assert mine["blocks"] == same["blocks"] and mine["purchase"] == same["purchase"]     # both Coolace sheets
+    hyd = next(r for r in mine["purchase_ledgers"]["rows"] if r["category"] == "LOCAL PURCHASE HYD @18%")
+    assert hyd["division"] == "Hydraulic" and hyd["group"] == "PURCHASES-HYDRO"
+    assert hyd["values"] == ["0.00", "500.00", "0.00", "500.00"]
+    assert by(mine)["Hydraulic"] - before["Hydraulic"] == 500 and by(mine)["Cooler"] == before["Cooler"]
+    # the purchase block: a column per group under Purchase Accounts
+    pb = mine["purchase"]
+    col = pb["columns"].index("PURCHASES-HYDRO")
+    assert {r["category"]: r["values"][col] for r in pb["rows"]}["Hydraulic"] == "500.00"
+
+    # import purchases are added into the cooler purchase column
+    for g, led, amt in (("Purchase - Oil Cooler", "LOCAL PURCHASE OC", "300"), ("PURCHASE IMPORT GST", "IMPORT PURCHASE", "200")):
+        masters.create_group(db, books, {"name": g, "parent": "Purchase Accounts"}, USER)
+        masters.create_ledger(db, books, {"name": led, "group": g}, USER)
+        db.commit()
+        engine.create_voucher(db, books, {
+            "voucher_type": "Journal", "voucher_number": f"J-{led}", "date": "2026-06-21",
+            "entries": [{"ledger": led, "amount": amt}, {"ledger": "Bharat Supplies", "amount": f"-{amt}"}]},
+            USER, action="post", source="tally")
+        db.commit()
+    pb = api.get(f"/api/v1/reports/mis-finance-sheet?{q}", headers=h).json()["purchase"]
+    assert "PURCHASE IMPORT GST" not in pb["columns"]
+    col = pb["columns"].index("Purchase - Oil Cooler")
+    assert {r["category"]: r["values"][col] for r in pb["rows"]}["Cooler"] == "500.00"
+    assert api.get(f"/api/v1/reports/mis-monthly-coolace?{q}&format=xlsx", headers=h).content[:2] == b"PK"
+    labels = {p["key"]: p["label"] for g in api.get("/api/v1/permissions", headers=h).json()["groups"] for p in g["permissions"]}
+    assert labels["report.mis-monthly-coolace"] == "MIS Monthly (P&L) - Coolace"

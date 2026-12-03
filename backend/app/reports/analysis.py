@@ -6,7 +6,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import false, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models import Ledger, StockGroup, StockItem, Voucher, VoucherEntry, VoucherInventoryLine, VoucherType
@@ -310,12 +310,13 @@ def _fifo_moves(db: Session, company_id: uuid.UUID, to_date: date, item_ids,
     return moves
 
 
-def _run_fifo(it: StockItem, moves: list, from_date: date, monthly: dict | None = None):
+def _run_fifo(it: StockItem, moves: list, from_date: date, monthly: dict | None = None, after: dict | None = None):
     """Walks one item's movements first-in-first-out.
 
     Returns (opening (qty, value) at from_date, remaining layers, period totals, cost per line id). An issue
     takes the cost of the oldest stock on hand; beyond that (negative stock) the last known rate. A sales
-    return comes back at the cost it last went out at, not at its selling price."""
+    return comes back at the cost it last went out at, not at its selling price.
+    after: filled with {line id: (quantity, value) on hand after that movement}."""
     layers: list[list] = []                    # [quantity, value] oldest first
     if it.opening_qty:
         layers.append([Decimal(it.opening_qty), Decimal(it.opening_value or 0)])
@@ -361,6 +362,8 @@ def _run_fifo(it: StockItem, moves: list, from_date: date, monthly: dict | None 
             if in_period:
                 add("in_qty", qty)
                 add("in_value", value)
+            if after is not None:
+                after[line.id] = on_hand()
             continue
         cost, need = ZERO, qty
         while need > 0 and layers:
@@ -383,6 +386,8 @@ def _run_fifo(it: StockItem, moves: list, from_date: date, monthly: dict | None 
         if qty:
             issue_rate = cost / qty
         line_cost[line.id] = cost
+        if after is not None:
+            after[line.id] = on_hand()
         if in_period:
             add("out_qty", qty)
             add("out_cost", cost)
@@ -396,6 +401,98 @@ def _run_fifo(it: StockItem, moves: list, from_date: date, monthly: dict | None 
         while len(monthly["snaps"]) < len(monthly["marks"]):
             monthly["snaps"].append(on_hand())
     return snap, layers, acc, line_cost
+
+
+def voucher_line_costs(db: Session, v: Voucher) -> list[dict | None]:
+    """FIFO cost of each stock line of a voucher, in its line order: what the stock it consumed or issued cost
+    (the oldest stock on hand at the voucher's date). None for a line that brings stock in, or a voucher not
+    posted (it has moved no stock yet)."""
+    lines = list(v.inventory_lines)
+    if not lines or v.status != POSTED:
+        return [None] * len(lines)
+    ids = {ln.stock_item_id for ln in lines}
+    moves = _fifo_moves(db, v.company_id, v.voucher_date, ids)
+    costs: dict = {}
+    for it in db.scalars(select(StockItem).where(StockItem.id.in_(ids))):
+        costs.update(_run_fifo(it, moves.get(it.id, []), v.voucher_date)[3])
+    out = []
+    for ln in lines:
+        c, q = costs.get(ln.id), abs(ln.quantity)
+        out.append(None if c is None or _inward(ln) else {"cost": m(c), "rate": m(c / q) if q else None})
+    # a production (stock / manufacturing journal): what was made costs what was consumed, shared by the value
+    # of each item made (product, co-product, scrap), else by quantity: its manufacturing rate at FIFO
+    made = [n for n, ln in enumerate(lines) if _inward(ln) and ln.quantity]
+    used = [o for n, o in enumerate(out) if o is not None and not _inward(lines[n])]
+    if made and used and v.voucher_type.base_type in ("Stock Journal", "Manufacturing Journal"):
+        total = sum((Decimal(o["cost"]) for o in used), ZERO)
+        weights = [abs(lines[n].amount) for n in made]
+        if not sum(weights, ZERO):
+            weights = [abs(lines[n].quantity) for n in made]
+        whole = sum(weights, ZERO)
+        for n, w in zip(made, weights):
+            share = total * w / whole if whole else ZERO
+            out[n] = {"cost": m(share), "rate": m(share / abs(lines[n].quantity)), "made": True}
+    return out
+
+
+def item_ledger(db: Session, company_id: uuid.UUID, item_id: uuid.UUID, from_date: date, to_date: date) -> dict:
+    """One stock item's movements in the period, like Tally's Stock Item Vouchers: opening, each voucher's
+    inward and outward quantity and value, and the closing quantity and value after it. Values are first-in-
+    first-out: an issue's cost is the oldest stock's, and the closing value is what remains on hand."""
+    it = db.get(StockItem, item_id)
+    if it is None or it.company_id != company_id:
+        raise LookupError("Stock item not found")
+    moves = _fifo_moves(db, company_id, to_date, [item_id]).get(item_id, [])
+    after: dict = {}
+    snap, layers, acc, line_cost = _run_fifo(it, moves, from_date, after=after)
+    ordered = sorted(moves, key=lambda x: (x[0], not _inward(x[1])))      # the order FIFO walked them in
+    qty = Decimal(it.opening_qty or 0) + sum((ln.quantity for d, ln, _ in ordered if d < from_date), ZERO)
+    opening_qty, opening_value = qty, snap[1]
+    lines = []
+    vouchers = {v.id: v for v in db.scalars(select(Voucher).where(
+        Voucher.id.in_([ln.voucher_id for d, ln, _ in ordered if d >= from_date] or [None])))}
+    for d, ln, base in ordered:
+        if d < from_date:
+            continue
+        v = vouchers[ln.voucher_id]
+        qty += ln.quantity
+        inward = _inward(ln)
+        party = v.party_ledger.name if v.party_ledger else next((e.ledger.name for e in v.entries), None)
+        on_qty, on_value = after.get(ln.id, (ZERO, ZERO))
+        lines.append({
+            "voucher_id": str(v.id), "date": str(d), "voucher_type": v.voucher_type.name, "voucher_number": v.voucher_number,
+            "party": party, "godown": ln.godown, "base_type": base,
+            "in_qty": _qty(abs(ln.quantity)) if inward and ln.quantity else None,
+            "in_value": m(line_cost.get(ln.id, ln.amount)) if inward else None,
+            "out_qty": _qty(abs(ln.quantity)) if not inward and ln.quantity else None,
+            "out_value": m(abs(ln.amount)) if not inward else None,          # the voucher's value (e.g. the sale price)
+            "out_cost": m(line_cost.get(ln.id, ZERO)) if not inward else None,   # its FIFO cost
+            "rate": m(ln.rate), "closing_qty": _qty(qty),
+            # the FIFO value of what is on hand; nil while the stock is below zero
+            "closing_value": m(on_value) if qty > 0 else m(ZERO)})
+        x = lines[-1]
+        x["in_rate"] = _per(x["in_value"], x["in_qty"])
+        x["out_rate"] = _per(x["out_value"], x["out_qty"])
+        x["cost_rate"] = _per(x["out_cost"], x["out_qty"])
+        x["closing_rate"] = _per(x["closing_value"], x["closing_qty"])
+    close_value = sum((v for _, v in layers), ZERO)
+    return {"item": it.name, "item_id": str(it.id), "unit": it.unit, "from": str(from_date), "to": str(to_date),
+            "opening_qty": _qty(opening_qty), "opening_value": m(opening_value if opening_qty > 0 else ZERO),
+            "in_qty": _qty(acc["in_qty"]), "in_value": m(acc["in_value"]),
+            "out_qty": _qty(acc["out_qty"]), "out_cost": m(acc["out_cost"]),
+            "closing_qty": _qty(qty), "closing_value": m(close_value if qty > 0 else ZERO),
+            "short_qty": _qty(acc["short_qty"]), "lines": lines, "rows": lines,
+            "opening_rate": _per(opening_value, opening_qty) if opening_qty > 0 else None,
+            "in_rate": _per(acc["in_value"], acc["in_qty"]), "cost_rate": _per(acc["out_cost"], acc["out_qty"]),
+            "closing_rate": _per(close_value, qty) if qty > 0 else None}
+
+
+def _per(value, qty) -> str | None:
+    """value / quantity, to the paisa (None without both)."""
+    if value in (None, "") or qty in (None, ""):
+        return None
+    q = Decimal(str(qty))
+    return m(Decimal(str(value)) / q) if q else None
 
 
 def fifo_rates(db: Session, company_id: uuid.UUID, as_of: date, names: list[str],
@@ -715,7 +812,7 @@ def _godown_parents(db: Session, company_id) -> dict:
 
 
 def godown_summary(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, *, item: uuid.UUID | None = None,
-                   category: str | None = None, stock_group: uuid.UUID | None = None) -> dict:
+                   category: str | None = None, stock_group: uuid.UUID | None = None, item_ids=None) -> dict:
     """Stock by store (godown) and item for the period: opening, inward, outward and closing, quantity, rate
     and value. Quantities are those of each godown, as Tally keeps them (they may go below zero); outward is
     at FIFO cost (of the item as a whole), inward at its value; opening and closing are valued at the item's
@@ -723,7 +820,7 @@ def godown_summary(db: Session, company_id: uuid.UUID, from_date: date, to_date:
     report cannot hold less than nothing."""
     items = {i.id: i for i in db.scalars(select(StockItem).where(StockItem.company_id == company_id))
              if (not item or i.id == item) and (not category or (i.category or "") == category)
-             and (not stock_group or i.group_id == stock_group)}
+             and (not stock_group or i.group_id == stock_group) and (item_ids is None or i.id in item_ids)}
     moves = _fifo_moves(db, company_id, to_date, items)
     groups, main_groups = _group_names(db, company_id), _main_groups(db, company_id)
     store_group = _main_godowns(db, company_id)         # store group: the godown straight under Primary
@@ -881,3 +978,380 @@ def wo_manufacturing(db: Session, company_id: uuid.UUID, from_date: date, to_dat
         v["consumed_groups"] = groups
     data["total"]["divisions"] = split(period)
     return data
+
+
+# ------------------------------------------------------------------ consumption of finished goods, from manufacturing
+
+FG_STORE = re.compile(r"FINISH|\bFG\b", re.I)     # the finished goods stores (godowns)
+
+def fg_consumption(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, *, basis: str = "sold",
+                   level: str = "group", item: uuid.UUID | None = None, stock_group: uuid.UUID | None = None) -> dict:
+    """Material consumed for each finished good, by the stock group of what was consumed, worked back from the
+    manufacturing vouchers (Manufacturing Journal, WO manufacturing and other stock journals that make an item
+    from others).
+
+    Each finished good's consumption per unit (its "recipe") is what its manufacturing vouchers in the period
+    consumed, divided by the quantity they made; with none in the period, those up to the period's end. The
+    consumed value is shared among the items made on a voucher by their value (Tally's split), else quantity.
+    basis "sold": recipe x quantity sold in the period (returns deducted): the reverse calculation of the
+    consumption in what was sold. basis "produced": what the period's manufacturing vouchers actually consumed.
+    level "group": the consumed item's own stock group; "main": its main group (straight under Primary)."""
+    if basis not in ("sold", "produced", "store", "movement"):
+        raise ValueError("basis must be sold, produced, store or movement")
+    names = _group_names(db, company_id)
+    mains = _main_groups(db, company_id)
+    items = {it.id: it for it in db.scalars(select(StockItem).where(StockItem.company_id == company_id))}
+
+    def col(gid):
+        return (mains.get(gid) if level == "main" else names.get(gid)) or "(no group)"
+    rows = db.execute(
+        select(VoucherInventoryLine, Voucher.voucher_date, Voucher.id)
+        .join(Voucher, Voucher.id == VoucherInventoryLine.voucher_id)
+        .join(VoucherType, VoucherType.id == Voucher.voucher_type_id)
+        .where(Voucher.company_id == company_id, Voucher.status == POSTED, VoucherType.base_type.in_(JOURNAL_BASES),
+               Voucher.voucher_date <= to_date)).all()
+    by_voucher: dict = defaultdict(list)
+    dates = {}
+    for line, vdate, vid in rows:
+        by_voucher[vid].append(line)
+        dates[vid] = vdate
+    # per finished good, for the period and for all time up to its end: made qty, vouchers, {group: [value, qty, units]}
+    made = {"period": defaultdict(lambda: {"qty": ZERO, "value": ZERO, "vouchers": set(), "groups": defaultdict(lambda: [ZERO, ZERO, set()])}),
+            "all": defaultdict(lambda: {"qty": ZERO, "value": ZERO, "vouchers": set(), "groups": defaultdict(lambda: [ZERO, ZERO, set()])})}
+    for vid, lines in by_voucher.items():
+        ins = [l for l in lines if _inward(l) and l.quantity > 0]
+        outs = [l for l in lines if not _inward(l)]
+        in_items, out_items = {l.stock_item_id for l in ins}, {l.stock_item_id for l in outs}
+        components = [l for l in outs if l.stock_item_id not in in_items]
+        produced = [l for l in ins if l.stock_item_id not in out_items]
+        if not components or not produced:
+            continue                                  # a transfer between godowns, not production
+        weight = sum((abs(l.amount) for l in produced), ZERO)
+        qty_total = sum((l.quantity for l in produced), ZERO)
+        in_period = from_date <= dates[vid] <= to_date
+        for p in produced:
+            share = abs(p.amount) / weight if weight else (p.quantity / qty_total if qty_total else ZERO)
+            for scope in (("period", "all") if in_period else ("all",)):
+                rec = made[scope][p.stock_item_id]
+                rec["qty"] += p.quantity
+                rec["value"] += abs(p.amount)
+                rec["vouchers"].add(vid)
+                for c in components:
+                    g = rec["groups"][col(items[c.stock_item_id].group_id if c.stock_item_id in items else None)]
+                    g[0] += abs(c.amount) * share
+                    g[1] += abs(c.quantity) * share
+                    g[2].add(c.unit)
+
+    def keep(iid):
+        it = items.get(iid)
+        if item and iid != item:
+            return False
+        if stock_group and (not it or stock_group not in _chain(it.group_id)):
+            return False
+        return True
+    groups = {g.id: g for g in db.scalars(select(StockGroup).where(StockGroup.company_id == company_id))}
+
+    def _chain(gid):
+        out, seen = [], set()
+        while gid in groups and gid not in seen:
+            seen.add(gid)
+            out.append(gid)
+            gid = groups[gid].parent_id
+        return out
+    if basis == "movement":
+        return _fg_store_movement(db, company_id, from_date, to_date, made, keep, level)
+    if basis == "sold":
+        sold = trade_analysis(db, company_id, "sales", from_date, to_date, by="item")["rows"]
+        wanted = [(uuid.UUID(r["key"]), Decimal(r["quantity"] or 0), r["unit"], Decimal(r["value"])) for r in sold]
+    elif basis == "store":
+        # what lies in the finished goods stores (godowns named finished goods / FG) at the period's end, at its
+        # FIFO value: the material it holds, worked back the same way
+        gs = godown_summary(db, company_id, from_date, to_date, item_ids=set(made["all"]) | ({item} if item else set()))
+        fg_stores = sorted({r["store"] for r in gs["rows"] if not re.search(r"WIP", r["store"], re.I)
+                            and (FG_STORE.search(r["store"]) or FG_STORE.search(r["store_group"]))})
+        held = defaultdict(lambda: [ZERO, ZERO, None])
+        for r in gs["rows"]:
+            if r["store"] in fg_stores and Decimal(r["closing_qty"]) > 0:
+                h = held[uuid.UUID(r["item_id"])]
+                h[0] += Decimal(r["closing_qty"])
+                h[1] += Decimal(r["closing_value"])
+                h[2] = r["unit"]
+        wanted = [(iid, q, unit, v) for iid, (q, v, unit) in held.items()]
+    else:
+        wanted = [(iid, rec["qty"], items[iid].unit if iid in items else None, rec["value"])
+                  for iid, rec in made["period"].items()]
+    out_rows, no_recipe = [], []
+    cols: dict = defaultdict(lambda: ZERO)
+    for iid, qty, unit, worth in wanted:
+        if not keep(iid) or not qty:
+            continue
+        it = items.get(iid)
+        src = "period" if iid in made["period"] else "earlier" if iid in made["all"] else None
+        if src is None:
+            no_recipe.append({"item_id": str(iid), "stock_item": it.name if it else "", "quantity": _qty(qty), "unit": unit,
+                              "sale_value": m(worth)})
+            continue
+        rec = made["period" if src == "period" else "all"][iid]
+        factor = (qty / rec["qty"]) if rec["qty"] else ZERO     # produced basis: 1
+        by = {}
+        for g, (v, q, units) in rec["groups"].items():
+            by[g] = {"value": m(v * factor), "quantity": _qty((q * factor).quantize(Decimal("0.0001"))) if len(units) == 1 else None,
+                     "unit": next(iter(units)) if len(units) == 1 else None}
+            cols[g] += v * factor
+        total = sum((Decimal(x["value"]) for x in by.values()), ZERO)
+        out_rows.append({"item_id": str(iid), "stock_item": it.name if it else "",
+                         "stock_group": names.get(it.group_id) if it else None,
+                         "parent_group": mains.get(it.group_id) if it else None,
+                         "quantity": _qty(qty), "unit": unit, "made_quantity": _qty(rec["qty"]),
+                         "vouchers": len(rec["vouchers"]), "recipe": src, "groups": by,
+                         "value": m(total), "rate": _rate(total, qty),
+                         # basis sold: the sales value; produced: the value made (as Tally valued it on the vouchers)
+                         "sale_value": m(worth), "pct": m(total / worth * 100) if worth else None})
+    out_rows.sort(key=lambda r: -Decimal(r["value"]))
+    columns = [g for g, _ in sorted(cols.items(), key=lambda x: -x[1])]
+    grand = sum(cols.values(), ZERO)
+    worth_total = sum((Decimal(r["sale_value"]) for r in out_rows), ZERO)
+    return {"from": str(from_date), "to": str(to_date), "basis": basis, "level": level, "columns": columns,
+            "stores": fg_stores if basis == "store" else None,
+            "column_totals": {g: m(v) for g, v in cols.items()}, "rows": out_rows, "no_recipe": no_recipe,
+            "total": {"value": m(grand), "items": len(out_rows), "sale_value": m(worth_total),
+                      "pct": m(grand / worth_total * 100) if worth_total else None}}
+
+
+def _fg_store_movement(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, made: dict, keep, level: str) -> dict:
+    """RM consumption by stock group: what all the period's manufacturing vouchers consumed, and the finished
+    goods store's opening, inward, outward and closing turned back into the material they hold (quantity x each
+    finished good's consumption per unit from its manufacturing vouchers: the period's, else earlier ones)."""
+    FIELDS = ("opening", "inward", "outward", "closing")
+    gs = godown_summary(db, company_id, from_date, to_date, item_ids=set(made["all"]))
+    stores = sorted({r["store"] for r in gs["rows"] if not re.search(r"WIP", r["store"], re.I)
+                     and (FG_STORE.search(r["store"]) or FG_STORE.search(r["store_group"]))})
+    qty = defaultdict(lambda: {k: ZERO for k in FIELDS})
+    fifo = {k: ZERO for k in FIELDS}
+    units = {}
+    for r in gs["rows"]:
+        if r["store"] not in stores or not keep(uuid.UUID(r["item_id"])):
+            continue
+        q = qty[uuid.UUID(r["item_id"])]
+        for k, (qk, vk) in zip(FIELDS, (("opening_qty", "opening_value"), ("in_qty", "in_value"),
+                                         ("out_qty", "out_cost"), ("closing_qty", "closing_value"))):
+            q[k] += Decimal(r[qk])
+            fifo[k] += Decimal(r[vk])
+        units[uuid.UUID(r["item_id"])] = r["unit"]
+    blank = lambda: {k: ZERO for k in ("consumed", *FIELDS)}  # noqa: E731
+    by_group = defaultdict(blank)
+    for iid, rec in made["period"].items():                     # the actual consumption of the period
+        if keep(iid):
+            for g, (v, _q, _u) in rec["groups"].items():
+                by_group[g]["consumed"] += v
+    items = {it.id: it.name for it in db.scalars(select(StockItem).where(StockItem.company_id == company_id))}
+    item_rows = []
+    for iid, q in qty.items():
+        rec = made["period"].get(iid) or made["all"].get(iid)
+        if not rec or not rec["qty"]:
+            continue
+        per = {g: v / rec["qty"] for g, (v, _q, _u) in rec["groups"].items()}
+        unit_rm = sum(per.values(), ZERO)
+        for g, p in per.items():
+            for k in FIELDS:
+                by_group[g][k] += p * q[k]
+        item_rows.append({"item_id": str(iid), "stock_item": items.get(iid, ""), "unit": units.get(iid),
+                          "recipe": "period" if iid in made["period"] else "earlier", "rm_per_unit": m(unit_rm),
+                          **{f"{k}_qty": _qty(q[k]) for k in FIELDS}, **{f"{k}_rm": m(unit_rm * q[k]) for k in FIELDS}})
+    item_rows.sort(key=lambda r: r["stock_item"].casefold())
+    rows = [{"group": g, **{k: m(v[k]) for k in ("consumed", *FIELDS)}}
+            for g, v in sorted(by_group.items(), key=lambda x: -(x[1]["consumed"] + x[1]["closing"]))
+            if any(v.values())]
+    total = {k: m(sum((v[k] for v in by_group.values()), ZERO)) for k in ("consumed", *FIELDS)}
+    return {"from": str(from_date), "to": str(to_date), "basis": "movement", "level": level, "stores": stores,
+            "rows": rows, "total": total, "items": item_rows, "fifo": {k: m(v) for k, v in fifo.items()}}
+
+
+def manufacturing_vouchers(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, *, level: str = "main",
+                           item: uuid.UUID | None = None, stock_group: uuid.UUID | None = None,
+                           exclude_types: tuple = ("Stock Journal",)) -> dict:
+    """Every manufacturing voucher of the period, of any type (Manufacturing Journal, WO manufacturing, stock
+    journals that make an item from others): a row per finished good made, with its quantity and value and what
+    was consumed for it by the consumed items' stock group (level "group") or main group ("main"). Where a voucher
+    makes several items, its consumption is shared by their value (Tally's split), else quantity.
+    exclude_types: voucher type names left out (the plain Stock Journal by default)."""
+    names, mains = _group_names(db, company_id), _main_groups(db, company_id)
+    items = {it.id: it for it in db.scalars(select(StockItem).where(StockItem.company_id == company_id))}
+    groups = {g.id: g for g in db.scalars(select(StockGroup).where(StockGroup.company_id == company_id))}
+    left_out = {t.casefold() for t in exclude_types}
+
+    def chain(gid):
+        out, seen = [], set()
+        while gid in groups and gid not in seen:
+            seen.add(gid)
+            out.append(gid)
+            gid = groups[gid].parent_id
+        return out
+
+    def col(iid):
+        gid = items[iid].group_id if iid in items else None
+        return (mains.get(gid) if level == "main" else names.get(gid)) or "(no group)"
+    rows = db.execute(
+        select(VoucherInventoryLine, Voucher, VoucherType.name)
+        .join(Voucher, Voucher.id == VoucherInventoryLine.voucher_id)
+        .join(VoucherType, VoucherType.id == Voucher.voucher_type_id)
+        .where(Voucher.company_id == company_id, Voucher.status == POSTED, VoucherType.base_type.in_(JOURNAL_BASES),
+               Voucher.voucher_date.between(from_date, to_date))
+        .order_by(Voucher.voucher_date, Voucher.voucher_number, VoucherInventoryLine.line_no)).all()
+    by_voucher: dict = {}
+    for line, v, vtype in rows:
+        if vtype.casefold() not in left_out:
+            by_voucher.setdefault(v.id, (v, vtype, []))[2].append(line)
+    out, cols, types = [], defaultdict(lambda: ZERO), set()
+    for v, vtype, lines in by_voucher.values():
+        ins = [l for l in lines if _inward(l) and l.quantity > 0]
+        outs = [l for l in lines if not _inward(l)]
+        in_items, out_items = {l.stock_item_id for l in ins}, {l.stock_item_id for l in outs}
+        components = [l for l in outs if l.stock_item_id not in in_items]
+        produced = [l for l in ins if l.stock_item_id not in out_items]
+        if not components or not produced:
+            continue                                  # a transfer between godowns, not manufacturing
+        types.add(vtype)
+        consumed = defaultdict(lambda: ZERO)
+        for c in components:
+            consumed[col(c.stock_item_id)] += abs(c.amount)
+        weight = sum((abs(l.amount) for l in produced), ZERO)
+        qty_total = sum((l.quantity for l in produced), ZERO)
+        for p in produced:
+            it = items.get(p.stock_item_id)
+            if item and p.stock_item_id != item:
+                continue
+            if stock_group and (not it or stock_group not in chain(it.group_id)):
+                continue
+            share = abs(p.amount) / weight if weight else (p.quantity / qty_total if qty_total else ZERO)
+            by = {g: v_ * share for g, v_ in consumed.items()}
+            for g, x in by.items():
+                cols[g] += x
+            total = sum(by.values(), ZERO)
+            out.append({"voucher_id": str(v.id), "date": str(v.voucher_date), "voucher_type": vtype,
+                        "voucher_number": v.voucher_number, "item_id": str(p.stock_item_id),
+                        "stock_item": it.name if it else "", "stock_group": names.get(it.group_id) if it else None,
+                        "parent_group": mains.get(it.group_id) if it else None,
+                        "quantity": _qty(p.quantity), "unit": p.unit, "godown": p.godown,
+                        "groups": {g: m(x) for g, x in by.items()}, "value": m(total), "rate": _rate(total, p.quantity),
+                        "made_value": m(abs(p.amount)), "shared": len(produced) > 1})
+    # each FG item's stock at the period's end, all godowns, at FIFO value
+    made_ids = {uuid.UUID(r["item_id"]) for r in out}
+    stock = defaultdict(lambda: [ZERO, ZERO])
+    if made_ids:
+        for g in godown_summary(db, company_id, from_date, to_date, item_ids=made_ids)["rows"]:
+            s = stock[g["item_id"]]
+            s[0] += Decimal(g["closing_qty"])
+            s[1] += Decimal(g["closing_value"])
+    for r in out:
+        q, v = stock.get(r["item_id"], (ZERO, ZERO))
+        r["fg_stock_qty"], r["fg_stock_value"] = _qty(q), m(v)
+    columns = [g for g, _ in sorted(cols.items(), key=lambda x: -x[1])]
+    return {"from": str(from_date), "to": str(to_date), "level": level, "columns": columns,
+            "column_totals": {g: m(x) for g, x in cols.items()}, "voucher_types": sorted(types), "items": out,
+            "total": {"value": m(sum(cols.values(), ZERO)), "vouchers": len({r["voucher_id"] for r in out}),
+                      "made_value": m(sum((Decimal(r["made_value"]) for r in out), ZERO)),
+                      "fg_stock_value": m(sum((v for _q, v in stock.values()), ZERO))}}
+
+
+def _fg_store_names(db: Session, company_id: uuid.UUID) -> list[str]:
+    """The finished goods stores: godowns named finished goods / FG (or under one), not WIP ones."""
+    from app.models import Godown
+    tops = _main_godowns(db, company_id)
+    names = {g.name for g in db.scalars(select(Godown).where(Godown.company_id == company_id))}
+    names |= set(db.scalars(select(VoucherInventoryLine.godown).join(Voucher)
+                            .where(Voucher.company_id == company_id, VoucherInventoryLine.godown.is_not(None)).distinct()))
+    return sorted(n for n in names if not re.search(r"WIP", n, re.I)
+                  and (FG_STORE.search(n) or FG_STORE.search(tops.get(n, ""))))
+
+
+def fg_store(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, *, store: str | None = None,
+             item: uuid.UUID | None = None, stock_group: uuid.UUID | None = None) -> dict:
+    """The finished goods store, item by item: opening, inward (from manufacturing / stock journals, sales
+    returns, other), outward (on sales invoices, with their sale value, and other: transfers, delivery notes ...)
+    and closing, quantity and value. Quantities are those of the store godowns as Tally keeps them; outward is at
+    FIFO cost (of the item as a whole), inward at its value, opening and closing at the item's FIFO rate."""
+    stores = _fg_store_names(db, company_id)
+    chosen = [store] if store else stores
+    want = set(chosen) | ({MAIN_LOCATION} if MAIN_LOCATION in chosen else set())
+    groups = {g.id: g for g in db.scalars(select(StockGroup).where(StockGroup.company_id == company_id))}
+
+    def in_branch(gid):
+        seen = set()
+        while gid in groups and gid not in seen:
+            if gid == stock_group:
+                return True
+            seen.add(gid)
+            gid = groups[gid].parent_id
+        return False
+    all_items = {i.id: i for i in db.scalars(select(StockItem).where(StockItem.company_id == company_id))}
+    # the items that were ever in these stores
+    ids = set(db.scalars(select(VoucherInventoryLine.stock_item_id).join(Voucher)
+                         .where(Voucher.company_id == company_id, Voucher.voucher_date <= to_date,
+                                or_(VoucherInventoryLine.godown.in_(list(want) or [""]),
+                                    VoucherInventoryLine.godown.is_(None) if MAIN_LOCATION in want else false())).distinct()))
+    ids |= {i.id for i in all_items.values() if any((a.get("godown") or MAIN_LOCATION) in want for a in (i.opening_allocations or []))}
+    ids = {i for i in ids if i in all_items and (not item or i == item) and (not stock_group or in_branch(all_items[i].group_id))}
+    moves = _fifo_moves(db, company_id, to_date, ids)
+    names, mains = _group_names(db, company_id), _main_groups(db, company_id)
+    KEYS = ("oq", "made_q", "made_v", "ret_q", "ret_v", "oin_q", "oin_v", "sale_q", "sale_c", "sale_v", "oout_q", "oout_c")
+    rows = []
+    for iid in ids:
+        it = all_items[iid]
+        mv = moves.get(iid, [])
+        snap, layers, _acc, line_cost = _run_fifo(it, mv, from_date)
+        close_q, close_v = sum((q for q, _ in layers), ZERO), sum((v for _, v in layers), ZERO)
+        open_rate = snap[1] / snap[0] if snap[0] else None
+        close_rate = close_v / close_q if close_q else None
+        a = {k: ZERO for k in KEYS}
+        for al in it.opening_allocations or []:
+            if (al.get("godown") or MAIN_LOCATION) in want:
+                a["oq"] += Decimal(str(al.get("qty") or 0))
+        if not it.opening_allocations and it.opening_qty and MAIN_LOCATION in want:
+            a["oq"] += Decimal(it.opening_qty)
+        for d, line, base in mv:
+            if (line.godown or MAIN_LOCATION) not in want:
+                continue
+            qty, inward = abs(line.quantity), _inward(line)
+            if d < from_date:
+                a["oq"] += qty if inward else -qty
+            elif inward:
+                if base == "Credit Note":
+                    a["ret_q"] += qty
+                    a["ret_v"] += line_cost.get(line.id, line.amount)
+                elif base in JOURNAL_BASES:
+                    a["made_q"] += qty
+                    a["made_v"] += abs(line.amount)
+                else:
+                    a["oin_q"] += qty
+                    a["oin_v"] += abs(line.amount)
+            elif base == "Sales":
+                a["sale_q"] += qty
+                a["sale_c"] += line_cost.get(line.id, ZERO)
+                a["sale_v"] += abs(line.amount)
+            else:
+                a["oout_q"] += qty
+                a["oout_c"] += line_cost.get(line.id, ZERO)
+        in_q, in_v = a["made_q"] + a["ret_q"] + a["oin_q"], a["made_v"] + a["ret_v"] + a["oin_v"]
+        out_q, out_c = a["sale_q"] + a["oout_q"], a["sale_c"] + a["oout_c"]
+        cq = a["oq"] + in_q - out_q
+        if not any((a["oq"], in_q, out_q, cq)):
+            continue
+        ov = a["oq"] * open_rate if open_rate is not None else ZERO
+        cv = cq * close_rate if close_rate is not None else ZERO
+        rows.append({"item_id": str(iid), "stock_item": it.name, "stock_group": names.get(it.group_id),
+                     "parent_group": mains.get(it.group_id), "unit": it.unit,
+                     "opening_qty": _qty(a["oq"]), "opening_value": m(ov),
+                     "made_qty": _qty(a["made_q"]), "made_value": m(a["made_v"]),
+                     "return_qty": _qty(a["ret_q"]), "return_value": m(a["ret_v"]),
+                     "other_in_qty": _qty(a["oin_q"]), "other_in_value": m(a["oin_v"]),
+                     "in_qty": _qty(in_q), "in_value": m(in_v),
+                     "sales_qty": _qty(a["sale_q"]), "sales_cost": m(a["sale_c"]), "sales_value": m(a["sale_v"]),
+                     "other_out_qty": _qty(a["oout_q"]), "other_out_cost": m(a["oout_c"]),
+                     "out_qty": _qty(out_q), "out_cost": m(out_c),
+                     "closing_qty": _qty(cq), "closing_rate": _rate(cv, cq), "closing_value": m(cv)})
+    rows.sort(key=lambda r: r["stock_item"].casefold())
+    sums = ("opening_value", "made_value", "return_value", "other_in_value", "in_value", "sales_cost", "sales_value",
+            "other_out_cost", "out_cost", "closing_value")
+    return {"from": str(from_date), "to": str(to_date), "stores": stores, "store": store, "rows": rows,
+            "total": {k: m(sum((Decimal(r[k]) for r in rows), ZERO)) for k in sums}}
