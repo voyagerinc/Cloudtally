@@ -747,3 +747,36 @@ def test_two_way_sync_only_for_approved_customers(db, admin, portal):
     assert r.status_code == 200 and r.json()["sync_mode"] == "bidirectional", r.text
     assert api.get(f"{V1}/licence?company_id={books['id']}", headers=ha).json()["tally_one_way"] is False
     assert len(outbound.claim(db, 10, company_id)) == 1                      # "Power" goes to Tally now
+
+
+def test_repair_utility_is_a_download_never_an_update(db, admin, portal, tmp_path):
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+    from app.licensing import service
+    from app.models import License
+    repo = Path(__file__).resolve().parents[2]
+    subprocess.run([sys.executable, str(repo / "deploy" / "make_repair_tool.py"), "--version", "7.0.0",
+                    "--out", str(tmp_path)], check=True, capture_output=True)
+    pkg = tmp_path / "TallyCloud-Repair-7.0.0.zip"
+    with zipfile.ZipFile(pkg) as z:
+        assert sorted(z.namelist()) == ["README.txt", "Repair-TallyCloud.bat", "VERSION"]
+        bat = z.read("Repair-TallyCloud.bat")
+    assert bat.startswith(b"<# :\r\n@echo off\r\n") and b"\n" not in bat.replace(b"\r\n", b"")   # cmd.exe: CRLF only
+    assert b"\"app.cli\", \"init-db\"" in bat
+
+    lic = licence(admin, customer(admin), max_version="9")
+    assert _upload(admin, "1.0.0").status_code == 201                  # the program, as usual
+    r = api.post(f"{V1}/admin/releases", headers=admin, data={"version": "7.0.0", "platform": "windows-repair"},
+                 files={"file": (pkg.name, io.BytesIO(pkg.read_bytes()), "application/zip")})
+    assert r.status_code == 201, r.text
+    for rel in api.get(f"{V1}/admin/releases", headers=admin).json():
+        api.post(f"{V1}/admin/releases/{rel['id']}/status", headers=admin, json={"status": "published"})
+    # version numbers are counted per kind
+    assert api.get(f"{V1}/admin/releases/next-version", headers=admin).json()["latest"] == "1.0.0"
+    assert api.get(f"{V1}/admin/releases/next-version?platform=windows-repair", headers=admin).json()["latest"] == "7.0.0"
+    # an installation is offered the program, never the repair utility, however high its version
+    best = service.latest_release_for(db, db.get(License, lic["id"]), "0.9.0")
+    assert (best.version, best.platform) == ("1.0.0", "windows")
+    assert service.latest_release_for(db, db.get(License, lic["id"]), "1.0.0") is None

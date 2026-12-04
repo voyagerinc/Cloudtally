@@ -85,7 +85,9 @@ PY
   if [ "$action" = update ]; then
     old=$(git rev-parse HEAD)
     if [ "$old" = "$(git rev-parse @{u})" ]; then
-      echo "Already up to date; restarting anyway."
+      # an earlier update may have pulled the code and stopped before the database: finish it
+      echo "Already up to date; checking packages and the database, then restarting."
+      install_and_migrate || fail "Updating the packages or the database failed (see the log)."
     else
       echo "==> Pulling $(git rev-list --count HEAD..@{u}) commit(s)"
       git merge --ff-only @{u} || fail "The server copy has local changes, so it was not updated. Run 'git status' in $APP_DIR."

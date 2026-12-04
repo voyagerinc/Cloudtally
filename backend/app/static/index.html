@@ -606,6 +606,9 @@
     <span class="muted small">Packs, signs and publishes the version this portal runs. The portal also does this by
       itself after every deploy of a new version.</span></p>
   <form id="rel-form" class="panel row">
+    <label>Kind<select name="platform" id="rel-platform">
+      <option value="windows">Program update (TallyCloud-X.Y.Z.zip)</option>
+      <option value="windows-repair">Repair utility (TallyCloud-Repair-X.Y.Z.zip)</option></select></label>
     <label>Version<input name="version" required placeholder="1.1.0" pattern="\d+(\.\d+){0,3}"></label>
     <label>Installer<input name="file" type="file" required accept=".exe,.msi,.zip"></label>
     <label class="grow">Release notes<input name="release_notes" maxlength="4000"></label>

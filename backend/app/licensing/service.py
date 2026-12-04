@@ -115,10 +115,12 @@ def active_installations(db: Session, lic: License) -> int:
 
 
 def latest_release_for(db: Session, lic: License, current: str | None) -> SoftwareRelease | None:
-    """The newest published release this licence may use, if newer than `current`."""
+    """The newest published release this licence may use, if newer than `current`. Only program packages
+    (platform "windows"): tools such as the repair utility are downloads, never offered as an update."""
     best = None
     for r in db.scalars(select(SoftwareRelease).where(SoftwareRelease.status == "published",
-                                                      SoftwareRelease.product == lic.product)):
+                                                      SoftwareRelease.product == lic.product,
+                                                      SoftwareRelease.platform == "windows")):
         if version_allowed(r.version, lic.min_version, lic.max_version) and \
                 (best is None or version_tuple(r.version) > version_tuple(best.version)):
             best = r

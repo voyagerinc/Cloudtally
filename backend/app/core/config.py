@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://erp@localhost:55432/tally_erp"
     # Where server errors are written (Admin > Error log); empty: backend/logs/errors.log
     error_log: str = ""
+    # At startup, apply database migrations the program has and the database lacks
+    auto_migrate: bool = True
 
     # Background sync worker
     sync_poll_seconds: int = 15            # how often the worker wakes up

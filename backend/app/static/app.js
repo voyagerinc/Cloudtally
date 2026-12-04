@@ -4572,9 +4572,12 @@ $("#licf").onsubmit = async (e) => {
 
 // ------------------------------------------------------------------ licence portal: releases
 renderers.releases = async () => {
-  const [rows, nv] = await Promise.all([api("/admin/releases"), api("/admin/releases/next-version")]);
-  $("#rel-latest").textContent = nv.latest ? `Latest release: ${nv.latest}. The next one must be ${nv.next} or higher.`
-    : "No release yet: the first one is usually 1.0.0.";
+  const platform = $("#rel-platform").value;
+  const [rows, nv] = await Promise.all([api("/admin/releases"),
+    api(`/admin/releases/next-version?platform=${encodeURIComponent(platform)}`)]);
+  const kind = platform === "windows" ? "release" : "repair utility";
+  $("#rel-latest").textContent = nv.latest ? `Latest ${kind}: ${nv.latest}. The next one must be ${nv.next} or higher.`
+    : `No ${kind} yet: the first one is usually 1.0.0.`;
   const vin = $("#rel-form").elements.namedItem("version");
   if (!vin.value) vin.value = nv.next;
   table($("#rel-table"), [
@@ -4597,6 +4600,7 @@ $("#rel-build").onclick = async () => {
   try { const r = await api("/admin/releases/build-current", { method: "POST" }); $("#rel-msg").textContent = `Version ${r.version} is published.`; await renderers.releases(); }
   catch (err) { $("#rel-msg").textContent = err.message; }
 };
+$("#rel-platform").onchange = () => { $("#rel-form").elements.namedItem("version").value = ""; renderers.releases(); };
 $("#rel-form").onsubmit = async (e) => {
   e.preventDefault();
   const btn = e.target.querySelector("button"); btn.disabled = true; $("#rel-msg").textContent = "Uploading…";
@@ -4615,7 +4619,7 @@ renderers.mylicence = async () => {
       ${p.hosted_users != null ? ` · ${p.hosted_users} user(s) working now` : ""}</p>` : ""}
     <h3>Downloads</h3>
     ${dl.length ? `<table><thead><tr><th>Version</th><th>File</th><th class="num">Size</th><th>Released</th><th>What is new</th><th></th></tr></thead><tbody>${dl.map((r) =>
-      `<tr><td>${esc(r.version)}</td><td>${esc(r.file_name)}<div class="small muted">SHA-256 ${esc(r.sha256)}</div></td><td class="num">${size(r.file_size)}</td>
+      `<tr><td>${esc(r.version)}</td><td>${r.platform === "windows-repair" ? "<b>Repair utility</b>: unpack on the Tally Cloud server, double-click Repair-TallyCloud.bat<br>" : ""}${esc(r.file_name)}<div class="small muted">SHA-256 ${esc(r.sha256)}</div></td><td class="num">${size(r.file_size)}</td>
         <td>${fmtDate(r.published_at?.slice(0, 10))}</td><td class="wrap">${esc(r.release_notes || "")}</td>
         <td><button type="button" data-dl="${r.id}">Download</button></td></tr>`).join("")}</tbody></table>`
       : `<p class="muted">No installer is available for your licence yet. Voyager publishes one shortly; if it

@@ -38,6 +38,9 @@ async def lifespan(_app: FastAPI):
     from app.licensing.client import heartbeat
     from app.licensing.service import expiry_notices
     from app.workers.auto_sync import auto_sync
+    if settings.auto_migrate:
+        from app.core.schema import ensure_up_to_date
+        ensure_up_to_date(engine)   # an update that skipped the database step must not break every screen
     if auto_sync.load_saved():
         auto_sync.start()   # when off, it can still be switched on from the Sync tab
     if settings.license_mode == "client":
@@ -80,12 +83,15 @@ async def correlation(request: Request, call_next):
 async def server_error(request: Request, exc: Exception):
     """Any error the app did not expect: written to the error log with a reference the user is shown."""
     from app.core import errorlog
+    from app.core.schema import looks_outdated
     log.exception("unhandled error on %s %s", request.method, request.url.path)
     ref = errorlog.record(request, exc)
+    why = (" The database is older than this version of Tally Cloud: restart Tally Cloud (it updates its database "
+           "when it starts), or run: python -m app.cli init-db." if looks_outdated(exc) else "")
     return JSONResponse(status_code=500, content={
         "code": "server_error", "error_ref": ref,
         "detail": f"The server could not do this ({type(exc).__name__}). Error ref {ref}: a super admin finds the "
-                  f"details under Admin > Error log."})
+                  f"details under Admin > Error log.{why}"})
 
 
 @app.exception_handler(VoucherError)
