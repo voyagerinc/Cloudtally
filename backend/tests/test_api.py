@@ -642,3 +642,156 @@ def test_voucher_type_name_wise_rights(db, books, admin):
     r = client.patch(url, json={"voucher_rights": None}, headers=admin)      # back to every voucher type
     assert r.json()["voucher_rights"] is None
     assert client.get(f"/api/v1/vouchers/{pay['id']}", headers=clerk).status_code == 200
+
+
+def test_receipt_analysis_pays_the_oldest_bills_first(books, admin):
+    """Each receipt is set off against the oldest open bills, whatever bill reference it was given."""
+    voucher(books, admin)                                                              # INV-001 11,800 on 20 Apr
+    sale = lambda d, no, amt: voucher(books, admin, date=d, entries=[                 # noqa: E731
+        {"ledger": "Acme Traders", "debit": amt, "bills": [{"type": "New Ref", "name": no, "amount": amt}]},
+        {"ledger": "Sales", "credit": amt}])
+    assert sale("2026-05-10", "INV-002", "5900").status_code == 201
+
+    def receipt(d, amt, bills=()):
+        r = client.post(f"/api/v1/companies/{books}/vouchers", headers=admin, json={
+            "voucher_type": "Receipt", "date": d, "action": "post",
+            "entries": [{"ledger": "HDFC Bank", "debit": amt}, {"ledger": "Acme Traders", "credit": amt, "bills": list(bills)}]})
+        assert r.status_code == 201, r.text
+    receipt("2026-05-20", "12000", [{"type": "Agst Ref", "name": "INV-002", "amount": "-12000"}])   # booked against the newer bill
+    receipt("2026-05-25", "1000")
+    receipt("2026-06-05", "6000")                       # pays the rest of INV-002; 1,300 left as an advance
+    assert sale("2026-06-10", "INV-003", "2000").status_code == 201                  # takes the advance
+
+    q = f"/api/v1/reports/receipt-fifo?company_id={books}&from_date=2026-04-01&to_date=2026-06-30"
+    r = client.get(q, headers=admin).json()
+    got = [(x["receipt_date"], x["bill"], x["adjusted"], x["days"]) for x in r["rows"]]
+    assert got == [("2026-05-20", "INV-001", "11800.00", 30), ("2026-05-20", "INV-002", "200.00", 10),
+                   ("2026-05-25", "INV-002", "1000.00", 15), ("2026-06-05", "INV-002", "4700.00", 26),
+                   ("2026-06-05", "INV-003", "1300.00", -5)]
+    assert r["total"]["received"] == "19000.00" and r["total"]["adjusted"] == "19000.00" and r["total"]["advance"] == "0.00"
+    p = r["parties"][0]
+    assert (p["party"], p["receipts"], p["received"]) == ("Acme Traders", 3, "19000.00")
+    # up to 5 Jun the 1,300 is still an advance
+    early = client.get(q.replace("2026-06-30", "2026-06-07"), headers=admin).json()
+    assert early["rows"][-1]["bill"] == "Advance / on account" and early["rows"][-1]["adjusted"] == "1300.00"
+    assert early["total"]["advance"] == "1300.00"
+    one = client.get(q + "&party=Acme%20Traders", headers=admin).json()
+    assert len(one["rows"]) == 5
+    assert client.get(q + "&party=Nobody", headers=admin).status_code == 404
+    x = client.get(q + "&format=xlsx", headers=admin)
+    assert x.status_code == 200 and x.content[:2] == b"PK"
+
+
+def test_bill_wise_received_analysis(db, books, admin):
+    """The same FIFO set-off bill by bill: each bill with the receipts that paid it, and what is pending.
+    A proforma invoice is a memo, not a bill."""
+    import uuid as _uuid
+    from app.models import VoucherType
+    db.add(VoucherType(company_id=_uuid.UUID(books), name="Performa Invoice", base_type="Sales"))
+    db.commit()
+    assert voucher(books, admin, voucher_type="Performa Invoice", date="2026-04-05", entries=[
+        {"ledger": "Acme Traders", "debit": "50000"}, {"ledger": "Sales", "credit": "50000"}]).status_code == 201
+    voucher(books, admin)                                                              # INV-001 11,800 on 20 Apr
+    assert voucher(books, admin, date="2026-05-10", entries=[
+        {"ledger": "Acme Traders", "debit": "5900", "bills": [{"type": "New Ref", "name": "INV-002", "amount": "5900"}]},
+        {"ledger": "Sales", "credit": "5900"}]).status_code == 201
+    for d, amt in (("2026-05-20", "12000"), ("2026-06-05", "3000")):
+        assert client.post(f"/api/v1/companies/{books}/vouchers", headers=admin, json={
+            "voucher_type": "Receipt", "date": d, "action": "post",
+            "entries": [{"ledger": "HDFC Bank", "debit": amt}, {"ledger": "Acme Traders", "credit": amt}]}).status_code == 201
+    q = f"/api/v1/reports/receipt-fifo?company_id={books}&from_date=2026-04-01&to_date=2026-06-30&view=bill"
+    r = client.get(q, headers=admin).json()
+    one, two = r["bills"]
+    assert (one["bill"], one["status"], one["paid_on"], one["days_to_pay"], one["pending"]) == ("INV-001", "Paid", "2026-05-20", 30, "0.00")
+    assert [(s["date"], s["amount"]) for s in one["settlements"]] == [("2026-05-20", "11800.00")]
+    assert (two["bill"], two["status"], two["received_in_period"], two["pending"]) == ("INV-002", "Part paid", "3200.00", "2700.00")
+    assert (one["times_received"], two["times_received"], two["received"]) == (1, 2, "3200.00")
+    assert [(s["date"], s["amount"], s["days"]) for s in two["settlements"]] == [("2026-05-20", "200.00", 10), ("2026-06-05", "3000.00", 26)]
+    assert two["overdue_days"] == 51
+    assert r["bill_total"] == {"bills": 2, "times_received": 3, "bill_amount": "17700.00", "received": "15000.00",
+                               "received_before": "0.00",
+                               "received_in_period": "15000.00", "pending": "2700.00", "avg_days": 28.9}
+    # a later period: INV-001 (paid before it) is left out; INV-002 shows what it received before
+    later = client.get(q.replace("2026-04-01", "2026-06-01"), headers=admin).json()
+    assert [(b["bill"], b["received_before"], b["received_in_period"]) for b in later["bills"]] == [("INV-002", "200.00", "3000.00")]
+    x = client.get(q + "&format=csv", headers=admin)
+    assert x.status_code == 200 and x.text.count("INV-002") == 2                     # a line per receipt
+
+
+def test_party_wise_outstanding_by_reference_else_fifo(db, books, admin):
+    """A receipt against a bill's reference pays that bill; without a reference, the oldest open bill first."""
+    import uuid as _uuid
+    from app.models import VoucherType
+    db.add(VoucherType(company_id=_uuid.UUID(books), name="Proforma Invoice", base_type="Sales"))
+    db.commit()
+    assert voucher(books, admin, voucher_type="Proforma Invoice", date="2026-04-05", entries=[
+        {"ledger": "Acme Traders", "debit": "50000"}, {"ledger": "Sales", "credit": "50000"}]).status_code == 201
+    voucher(books, admin)                                                              # INV-001 11,800 on 20 Apr
+    assert voucher(books, admin, date="2026-05-10", entries=[
+        {"ledger": "Acme Traders", "debit": "5900", "bills": [{"type": "New Ref", "name": "INV-002", "amount": "5900"}]},
+        {"ledger": "Sales", "credit": "5900"}]).status_code == 201
+
+    def receipt(d, amt, bills=()):
+        r = client.post(f"/api/v1/companies/{books}/vouchers", headers=admin, json={
+            "voucher_type": "Receipt", "date": d, "action": "post",
+            "entries": [{"ledger": "HDFC Bank", "debit": amt}, {"ledger": "Acme Traders", "credit": amt, "bills": list(bills)}]})
+        assert r.status_code == 201, r.text
+    receipt("2026-05-20", "5000", [{"type": "Agst Ref", "name": "INV-002", "amount": "-5000"}])   # against its reference
+    receipt("2026-05-25", "4000")                                                                   # no bill details
+    receipt("2026-06-01", "7800", [{"type": "On Account", "name": "", "amount": "-7800"}])
+    receipt("2026-06-02", "300", [{"type": "Agst Ref", "name": "INV-999", "amount": "-300"}])      # no such bill
+
+    q = f"/api/v1/reports/party-bills?company_id={books}&from_date=2026-04-01&to_date=2026-06-30"
+    r = client.get(q, headers=admin).json()
+    assert [b["bill"] for b in r["bills"]] == ["INV-002"]                              # only what is open
+    b = r["bills"][0]
+    assert (b["bill_amount"], b["against_ref"], b["fifo"], b["received"], b["balance"], b["status"]) == \
+        ("5900.00", "5000.00", "300.00", "5300.00", "600.00", "Part received")
+    assert [(s["date"], s["how"], s["amount"]) for s in b["settlements"]] == [
+        ("2026-05-20", "Against reference", "5000.00"), ("2026-06-02", "FIFO (no reference)", "300.00")]
+    assert r["total"]["net_balance"] == "600.00" and r["advances"] == []
+    assert b["credit_days"] == 0 and r["parties"][0]["credit_days"] is None              # none set for Acme
+
+    a = client.get(q + "&mode=all", headers=admin).json()
+    one = a["bills"][0]
+    assert (one["bill"], one["status"], one["fifo"], one["times_received"]) == ("INV-001", "Received", "11800.00", 2)
+    assert [(s["date"], s["amount"]) for s in one["settlements"]] == [("2026-05-25", "4000.00"), ("2026-06-01", "7800.00")]
+    assert a["total"]["bill_amount"] == "17700.00" and a["total"]["received"] == "17100.00"
+    assert a["total"]["receipt"] == "17100.00" and a["total"]["against_ref"] == "5000.00"
+    x = client.get(q + "&mode=all&format=csv", headers=admin)
+    assert x.status_code == 200 and x.text.count("INV-001") == 2 and x.text.count("INV-002") == 2
+
+    # A month: the opening outstanding (on 31 May) and what was received in June
+    june = client.get(q.replace("2026-04-01", "2026-06-01") + "&mode=all", headers=admin).json()
+    one, two = june["bills"]
+    assert (one["bill"], one["previous"], one["received_before"], one["opening"], one["received"], one["balance"]) ==         ("INV-001", True, "4000.00", "7800.00", "7800.00", "0.00")
+    assert (two["bill"], two["opening"], two["received"], two["balance"]) == ("INV-002", "900.00", "300.00", "600.00")
+    assert [s_["before_period"] for s_ in two["settlements"]] == [True, False]
+    t = june["total"]
+    assert (t["opening_outstanding"], t["billed_in_period"], t["received_in_period"], t["closing_outstanding"]) ==         ("8700.00", "0.00", "8100.00", "600.00")
+    assert t["closing_outstanding"] == t["net_balance"]
+    out = client.get(q.replace("2026-04-01", "2026-06-01"), headers=admin).json()      # outstanding details: same totals
+    assert [b["bill"] for b in out["bills"]] == ["INV-002"] and out["total"]["opening_outstanding"] == "8700.00"
+
+
+def test_party_wise_outstanding_bill_adjusted_against_an_advance(books, admin):
+    """Advance received under its own reference, the invoice adjusted against it later: the invoice shows
+    the advance as received against it, nothing outstanding; before the invoice, it is an advance."""
+    r = client.post(f"/api/v1/companies/{books}/vouchers", headers=admin, json={
+        "voucher_type": "Receipt", "date": "2026-10-23", "action": "post",
+        "entries": [{"ledger": "HDFC Bank", "debit": "55371"},
+                    {"ledger": "Acme Traders", "credit": "55371", "bills": [{"type": "Advance", "name": "936", "amount": "-55371"}]}]})
+    assert r.status_code == 201, r.text
+    assert voucher(books, admin, date="2026-10-27", entries=[
+        {"ledger": "Acme Traders", "debit": "55371", "bills": [{"type": "Agst Ref", "name": "936", "amount": "55371"}]},
+        {"ledger": "Sales", "credit": "55371"}]).status_code == 201
+    q = f"/api/v1/reports/party-bills?company_id={books}&from_date=2026-10-01&mode=all"
+    r = client.get(q + "&to_date=2026-10-31", headers=admin).json()
+    b, = r["bills"]
+    assert (b["no_reference"], b["bill_amount"], b["against_ref"], b["fifo"], b["balance"], b["status"]) == \
+        (False, "55371.00", "55371.00", "0.00", "0.00", "Received")
+    assert [(s["date"], s["type"], s["how"]) for s in b["settlements"]] == [("2026-10-23", "Receipt", "Advance against reference 936")]
+    assert r["advances"] == [] and r["total"]["closing_outstanding"] == "0.00"
+    early = client.get(q + "&to_date=2026-10-25", headers=admin).json()               # before the invoice
+    assert early["bills"] == [] and [a["amount"] for a in early["advances"]] == ["55371.00"]
+    assert early["total"]["closing_outstanding"] == "-55371.00"

@@ -50,6 +50,8 @@ REPORTS: dict[str, str] = {
     "receivables": "Receivables (ageing)",
     "receivables-eway": "Receivables (ageing by e-way bill date)",
     "receivables-eway-monthly": "Receivables monthly (by e-way bill date)",
+    "receipt-fifo": "Receipt analysis (FIFO): amount received against bill details",
+    "party-bills": "Party-wise outstanding: bill-wise, with received details (by reference, else FIFO)",
     "payables": "Payables (ageing)",
     "sales-register": "Sales Register",
     "purchase-register": "Purchase Register",

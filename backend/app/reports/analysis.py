@@ -17,7 +17,8 @@ POSTED = "posted"
 BY = ("party", "date", "month", "item", "category", "stock_group", "voucher")
 SIDES = {"sales": ("Sales", "Credit Note"), "purchase": ("Purchase", "Debit Note")}
 # Shown but not counted by default: Tally keeps these as memos, not as sales or purchases.
-MEMO_TYPE = re.compile(r"proforma|quotation|estimate", re.I)
+# memos, not sales: proforma (also spelt pro forma / performa) invoices, quotations, estimates
+MEMO_TYPE = re.compile(r"pro[\s-]?forma|performa|quotation|estimate", re.I)
 
 
 def _qty(q: Decimal) -> str:

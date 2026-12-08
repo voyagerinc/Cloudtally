@@ -14,7 +14,7 @@ from app.reports import analysis, xlsx
 from app.api.deps import DB, CurrentUser, actor_of, authorize
 from app.connectors.tally import TallyError
 from app.core.security import Perm, has_perm
-from app.models import FinancialYear, TallyConnector
+from app.models import FinancialYear, Ledger, TallyConnector
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
@@ -25,7 +25,7 @@ CSV_ROWS = {
     "sales-analysis": "rows", "purchase-analysis": "rows", "sales-rm-cost": "rows", "fifo-costing": "items", "fifo-monthly": "rows", "godown-summary": "rows",
     "sales-fifo-cost": "rows", "sales-group-wise": "rows", "sales-group-units": "rows", "sales-item-units": "rows", "item-ledger": "rows", "purchase-item-wise": "rows", "stock-journal": "rows", "material-transfer-wip": "rows",
     "material-transfer-wip-main": "rows", "wo-manufacturing": "rows", "fg-consumption": "rows", "mfg-vouchers": "rows", "fg-store": "rows",
-    "gstr1": "rows", "gstr2": "rows", "hsn-summary": "rows", "einvoice": "rows", "eway-bill": "rows", "outstanding-monthly": "rows", "custom-fields": "rows", "cash-flow": "rows", "funds-flow": "rows",
+    "gstr1": "rows", "gstr2": "rows", "hsn-summary": "rows", "einvoice": "rows", "eway-bill": "rows", "outstanding-monthly": "rows", "receipt-fifo": "rows", "party-bills": "rows", "custom-fields": "rows", "cash-flow": "rows", "funds-flow": "rows",
 }
 
 
@@ -209,6 +209,93 @@ def outstanding_monthly(company_id: uuid.UUID, db: DB, user: CurrentUser, from_d
     f, t = _default_period(db, company_id, from_date, to_date)
     return _respond(db, user, company_id, "outstanding-monthly",
                     reports.outstanding_monthly(db, company_id, f, t, "receivable", fifo=fifo), format)
+
+
+RECEIPT_FIFO_LABELS = {"party": "Party", "receipt_date": "Receipt date", "receipt_no": "Receipt no.",
+                       "receipt_type": "Voucher type", "receipt_amount": "Amount received", "bill": "Bill",
+                       "bill_type": "Bill type", "bill_date": "Bill date", "bill_amount": "Bill amount",
+                       "due_date": "Due date", "adjusted": "Adjusted against the bill", "days": "Days from bill",
+                       "days_after_due": "Days after due date"}
+BILL_FIFO_LABELS = {"party": "Party", "bill": "Bill", "bill_type": "Bill type", "bill_date": "Bill date",
+                    "due_date": "Due date", "bill_amount": "Bill amount", "times_received": "Times received",
+                    "received": "Received", "status": "Status",
+                    "received_before": "Received before the period", "received_in_period": "Received in the period",
+                    "pending": "Pending", "paid_on": "Fully paid on", "days_to_pay": "Days to pay",
+                    "overdue_days": "Overdue days (pending)", "s_date": "Received on", "s_type": "Received by (voucher type)",
+                    "s_no": "Voucher no.", "s_amount": "Amount set off", "s_days": "Days from bill",
+                    "s_days_after_due": "Days after due date"}
+
+
+@router.get("/receipt-fifo")
+def receipt_fifo(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                 to_date: date | None = None, party: str | None = None,
+                 include: Literal["receipts", "all"] = "receipts", view: Literal["receipt", "bill"] = "receipt",
+                 format: Fmt = "json"):
+    """Receipt analysis by FIFO: each amount received in the period and the bills it paid, oldest bill first
+    (bill references made in Tally are not used), with the days from the bill and from its due date.
+    view=bill: bill-wise received analysis, each bill with the receipts that paid it and what is pending."""
+    authorize(db, user, company_id, Perm.report("receipt-fifo"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    lid = None
+    if party:
+        lid = db.scalar(select(Ledger.id).where(Ledger.company_id == company_id, Ledger.name == party))
+        if lid is None:
+            raise HTTPException(404, f"No party named {party}")
+    data = reports.receipt_fifo(db, company_id, f, t, "receivable", ledger_id=lid, include=include)
+    data["details"] = data["rows"]
+    data["view"] = view
+    if format in ("csv", "xlsx") and view == "bill":
+        rows = []
+        for b in data["bills"]:      # a line per amount that paid the bill; a bill nothing paid gets one line
+            for s in b["settlements"] or [{}]:
+                x = {**b, **{f"s_{k}": s.get(k) for k in ("date", "type", "no", "amount", "days", "days_after_due")}}
+                rows.append({BILL_FIFO_LABELS[k]: x[k] for k in BILL_FIFO_LABELS})
+        data["rows"] = rows
+    elif format in ("csv", "xlsx"):
+        data["rows"] = [{RECEIPT_FIFO_LABELS[k]: r[k] for k in RECEIPT_FIFO_LABELS} for r in data["details"]]
+    return _respond(db, user, company_id, "receipt-fifo", data, format)
+
+
+PARTY_BILL_LABELS = {"party": "Party", "bill": "Bill no.", "bill_date": "Bill date", "voucher_type": "Bill voucher type",
+                     "credit_days": "Credit days", "due_date": "Due date", "bill_amount": "Bill amount",
+                     "received_before": "Received before the period", "opening": "Opening (outstanding at the start)",
+                     "against_ref": "Received against reference",
+                     "fifo": "Received by FIFO (no reference)", "receipt": "By receipts", "credit_note": "By credit notes",
+                     "journal": "By journals", "other": "By others", "received": "Total received",
+                     "times_received": "Times received", "balance": "Balance", "status": "Status",
+                     "overdue_days": "Overdue days", "s_date": "Received on", "s_type": "Received by (voucher type)",
+                     "s_no": "Voucher no.", "s_how": "Adjusted", "s_amount": "Amount received",
+                     "s_before_period": "Received before the period"}
+
+
+@router.get("/party-bills")
+def party_bills(company_id: uuid.UUID, db: DB, user: CurrentUser, from_date: date | None = None,
+                to_date: date | None = None, party: str | None = None,
+                mode: Literal["outstanding", "all"] = "outstanding", format: Fmt = "json"):
+    """Party-wise outstanding bill by bill: bill no., date, amount, every amount received against it (against
+    the bill's reference in Tally; without a reference, oldest bill first by FIFO), the received total split,
+    and the balance. mode=outstanding: bills with a balance; mode=all: bill-wise received analysis, also the
+    bills fully received."""
+    authorize(db, user, company_id, Perm.report("party-bills"))
+    f, t = _default_period(db, company_id, from_date, to_date)
+    lid = None
+    if party:
+        lid = db.scalar(select(Ledger.id).where(Ledger.company_id == company_id, Ledger.name == party))
+        if lid is None:
+            raise HTTPException(404, f"No party named {party}")
+    data = reports.party_bills(db, company_id, f, t, "receivable", ledger_id=lid, mode=mode)
+    if format in ("csv", "xlsx"):
+        rows = []
+        for b in data["bills"]:      # a line per amount received; a bill nothing was received against: one line
+            for s in b["settlements"] or [{}]:
+                x = {**b, **{f"s_{k}": s.get(k) for k in ("date", "type", "no", "how", "amount", "before_period")}}
+                rows.append({PARTY_BILL_LABELS[k]: x[k] for k in PARTY_BILL_LABELS})
+        for a in data["advances"]:
+            rows.append({PARTY_BILL_LABELS["party"]: a["party"], PARTY_BILL_LABELS["bill"]: "Advance / on account",
+                         PARTY_BILL_LABELS["bill_date"]: a["date"], PARTY_BILL_LABELS["balance"]: "-" + a["amount"],
+                         PARTY_BILL_LABELS["s_type"]: a["type"], PARTY_BILL_LABELS["s_no"]: a["no"]})
+        data["rows"] = rows
+    return _respond(db, user, company_id, "party-bills", data, format)
 
 
 # ------------------------------------------------------------------ GST

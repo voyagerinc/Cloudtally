@@ -1362,6 +1362,11 @@ function reportUrl(fmt) {
   else { if (f) p.set("from_date", f); if (t) p.set("to_date", t); }
   if (name === "fg-consumption") { p.set("basis", fgChoice.basis); p.set("level", fgChoice.level); }
   if (name === "mfg-vouchers") p.set("level", fgChoice.level);
+  if (name === "party-bills") { p.set("mode", pbChoice.mode); if (rcChoice.party) p.set("party", rcChoice.party); }
+  if (name.startsWith("receipt-fifo")) {
+    path = "receipt-fifo"; p.set("include", rcChoice.include); if (rcChoice.party) p.set("party", rcChoice.party);
+    if (name === "receipt-fifo-bills") p.set("view", "bill");
+  }
   if (name === "fg-store" && fgChoice.store) p.set("store", fgChoice.store);
   if (name === "stock-journal" || name.startsWith("material-transfer-wip") || ["wo-manufacturing", "fg-consumption", "mfg-vouchers", "fg-store"].includes(name)) {
     const f2 = analysisParams();
@@ -2665,7 +2670,7 @@ renderers.reports = async () => {
     "day-book": dayBookView, "stock-summary": stockSummaryView, outstanding: (el) => outstandingView(el, "receivable"),
     "outstanding-payable": (el) => outstandingView(el, "payable"),
     "receivables-eway": (el) => outstandingView(el, "receivable", "eway"),
-    "receivables-eway-monthly": outstandingMonthlyView,
+    "receivables-eway-monthly": outstandingMonthlyView, "receipt-fifo": receiptFifoView, "receipt-fifo-bills": billFifoView, "party-bills": partyBillsView,
     "sales-analysis": (el) => analysisView(el, "sales-analysis"),
     "purchase-analysis": (el) => analysisView(el, "purchase-analysis"),
     "sales-rm-cost": (el) => analysisView(el, "sales-rm-cost"),
@@ -2884,6 +2889,191 @@ async function outstandingMonthlyView(el) {
     ...cols.map((c) => ({ label: c.label, num: true, get: (n) => (n.by && n.by[c.key] ? drcr(n.by[c.key]) : "") })),
     { label: "Closing balance", num: true, get: (n) => (n.closing != null ? drcr(n.closing) : "") },
   ], [...parties.values()].sort(byName).concat([total]), { title: "Party / bill" });
+}
+
+// Receipt analysis by FIFO: each receipt of the period and the bills it paid, oldest bill first.
+const rcChoice = { include: "receipts", party: "" };
+async function receiptFifoView(el) {
+  const f = await loadAnalysisFilters();
+  const p = rParams({ include: rcChoice.include });
+  if (rcChoice.party) p.set("party", rcChoice.party);
+  const r = await api(`/reports/receipt-fifo?${p}`);
+  const days = (d) => (d == null ? "" : d < 0 ? `<span class="muted" title="received before the bill (advance)">${d}</span>` : String(d));
+  const late = (d) => (d == null ? "" : d > 0 ? `<span class="error">${d}</span>` : `<span class="muted">${d}</span>`);
+  const avg = (d) => (d == null ? "" : String(d));
+  const parties = new Map();
+  for (const pt of r.parties) parties.set(pt.ledger_id, { label: pt.party, pt, receipts: new Map(), children: [] });
+  for (const x of r.details) {
+    const pt = parties.get(x.ledger_id);
+    if (!pt) continue;
+    let rc = pt.receipts.get(x.receipt_voucher_id);
+    if (!rc) {
+      rc = { label: `${x.receipt_date} · ${x.receipt_type} ${x.receipt_no || ""}`, rc: x,
+        children: [{ label: "Open the receipt ›", cls: "muted", open: () => drillVoucher(x.receipt_voucher_id, `${x.receipt_type} ${x.receipt_no || ""}`) }] };
+      pt.receipts.set(x.receipt_voucher_id, rc);
+      pt.children.push(rc);
+    }
+    rc.children.push({ label: x.bill_date ? `Bill ${x.bill || "(no number)"}` : x.bill, b: x, cls: x.bill_date ? "" : "muted",
+      open: x.bill_voucher_id ? () => drillVoucher(x.bill_voucher_id, `Bill ${x.bill}`) : null });
+  }
+  const t = r.total;
+  el.innerHTML = `<p class="small muted">Each amount received from ${esc(r.from)} to ${esc(r.to)}, set off against the party's
+      <b>oldest open bills first (FIFO)</b>, whatever bill reference was given in Tally. Proforma invoices are left out. A receipt before its bill is an advance:
+      the next bill takes it (negative days). <b>Advance / on account</b>: not set off against any bill by ${esc(r.to)}.
+      Days are from the bill date and from its due date (Tally's due date, else the party's credit days) to the receipt.
+      Click a receipt or bill to open it.</p>
+    <form class="row wrap filters" onsubmit="return false">
+      <label>Party <input id="rc-party" list="rc-parties" placeholder="all parties" value="${esc(rcChoice.party)}"></label>
+      <datalist id="rc-parties">${f.parties.map((x) => `<option value="${esc(x.name)}">`).join("")}</datalist>
+      <label>Show <select id="rc-include"><option value="receipts">Receipt vouchers</option>
+        <option value="all">All credits (also credit notes, journals)</option></select></label></form>
+    <div class="cards">
+      <div class="card"><div class="k">Received</div><div class="v">${money(t.received)}</div></div>
+      <div class="card"><div class="k">Against bills</div><div class="v">${money(t.adjusted)}</div></div>
+      <div class="card"><div class="k">Advance / on account</div><div class="v">${money(t.advance)}</div></div>
+      <div class="card"><div class="k">Average days from bill</div><div class="v">${avg(t.avg_days)}</div></div>
+      <div class="card"><div class="k">Average days after due</div><div class="v">${avg(t.avg_days_after_due)}</div></div></div>
+    <div id="t"></div>`;
+  $("#rc-include").value = rcChoice.include;
+  $("#rc-include").onchange = (e) => { rcChoice.include = e.target.value; receiptFifoView(el).catch((err) => alert(err.message)); };
+  $("#rc-party").onchange = (e) => { rcChoice.party = e.target.value.trim(); receiptFifoView(el).catch((err) => alert(err.message)); };
+  const total = { label: "Total", cls: "total", tot: t };
+  treeTable($("#t"), [
+    { label: "Amount received", num: true, get: (n) => (n.pt ? money(n.pt.received) : n.rc ? money(n.rc.receipt_amount) : n.tot ? money(n.tot.received) : "") },
+    { label: "Bill date", get: (n) => (n.b ? esc(n.b.bill_date || "") : "") },
+    { label: "Bill type", get: (n) => (n.b ? esc(n.b.bill_type || "") : "") },
+    { label: "Bill amount", num: true, get: (n) => (n.b && n.b.bill_amount ? money(n.b.bill_amount) : "") },
+    { label: "Due date", get: (n) => (n.b ? esc(n.b.due_date || "") : "") },
+    { label: "Adjusted", num: true, get: (n) => (n.b ? money(n.b.adjusted) : n.pt ? money(n.pt.adjusted) : n.tot ? money(n.tot.adjusted) : "") },
+    { label: "Advance / on account", num: true, get: (n) => (n.pt ? (+n.pt.advance ? money(n.pt.advance) : "") : n.tot ? money(n.tot.advance) : "") },
+    { label: "Days from bill", num: true, get: (n) => (n.b ? days(n.b.days) : n.pt ? avg(n.pt.avg_days) : n.tot ? avg(n.tot.avg_days) : "") },
+    { label: "Days after due", num: true, get: (n) => (n.b ? late(n.b.days_after_due) : n.pt ? avg(n.pt.avg_days_after_due) : n.tot ? avg(n.tot.avg_days_after_due) : "") },
+  ], [...parties.values()].sort(byName).concat([total]), { title: "Party / receipt / bill" });
+}
+
+// Bill-wise received analysis: each bill with the receipts (and credits) that paid it by FIFO, and what is pending.
+async function billFifoView(el) {
+  const f = await loadAnalysisFilters();
+  const p = rParams({ view: "bill" });
+  if (rcChoice.party) p.set("party", rcChoice.party);
+  const r = await api(`/reports/receipt-fifo?${p}`);
+  const late = (d) => (d == null ? "" : d > 0 ? `<span class="error">${d}</span>` : `<span class="muted">${d}</span>`);
+  const status = (s) => (s === "Paid" ? `<span class="muted">Paid</span>` : s === "Unpaid" ? `<span class="error">Unpaid</span>` : `<b>Part paid</b>`);
+  const parties = new Map();
+  for (const pt of r.bill_parties) parties.set(pt.ledger_id, { label: pt.party, pt, children: [] });
+  for (const b of r.bills) {
+    const pt = parties.get(b.ledger_id);
+    if (!pt) continue;
+    const kids = b.settlements.map((s) => ({ label: `${s.date} · ${s.type} ${s.no || ""}`, s, cls: s.days < 0 ? "muted" : "",
+      open: s.voucher_id ? () => drillVoucher(s.voucher_id, `${s.type} ${s.no || ""}`) : null }));
+    if (b.bill_voucher_id) kids.unshift({ label: "Open the bill ›", cls: "muted", open: () => drillVoucher(b.bill_voucher_id, `Bill ${b.bill}`) });
+    pt.children.push({ label: `${b.bill || "(no number)"}`, b, children: kids });
+  }
+  const t = r.bill_total;
+  el.innerHTML = `<p class="small muted">Each customer's sales invoices (every sales voucher type; <b>proforma invoices are left out</b>)
+      dated ${esc(r.from)} to ${esc(r.to)}, and older ones paid in that period or still pending on ${esc(r.to)}: the bill amount,
+      how many times money was received against it, how much, and what is pending. Receipts, credit notes and journals pay the party's <b>oldest open bill first
+      (FIFO)</b>, whatever bill reference was given in Tally; an advance received before the bill shows negative days.
+      Due date: Tally's, else the party's credit days. Click a bill to see its receipts.</p>
+    <form class="row wrap filters" onsubmit="return false">
+      <label>Party <input id="rc-party" list="rc-parties" placeholder="all parties" value="${esc(rcChoice.party)}"></label>
+      <datalist id="rc-parties">${f.parties.map((x) => `<option value="${esc(x.name)}">`).join("")}</datalist></form>
+    <div class="cards">
+      <div class="card"><div class="k">Bills</div><div class="v">${t.bills}</div></div>
+      <div class="card"><div class="k">Bill amount</div><div class="v">${money(t.bill_amount)}</div></div>
+      <div class="card"><div class="k">Received</div><div class="v">${money(t.received)}</div></div>
+      <div class="card"><div class="k">Times received</div><div class="v">${t.times_received}</div></div>
+      <div class="card"><div class="k">Pending</div><div class="v">${money(t.pending)}</div></div>
+      <div class="card"><div class="k">Average days to receive</div><div class="v">${t.avg_days ?? ""}</div></div></div>
+    <div id="t"></div>`;
+  $("#rc-party").onchange = (e) => { rcChoice.party = e.target.value.trim(); billFifoView(el).catch((err) => alert(err.message)); };
+  const total = { label: "Total", cls: "total", pt: t };
+  treeTable($("#t"), [
+    { label: "Bill date", get: (n) => (n.b ? esc(n.b.bill_date) : "") },
+    { label: "Due date", get: (n) => (n.b ? esc(n.b.due_date) : "") },
+    { label: "Bill amount", num: true, get: (n) => (n.b ? money(n.b.bill_amount) : n.pt ? money(n.pt.bill_amount) : "") },
+    { label: "Times received", num: true, get: (n) => (n.b ? String(n.b.times_received) : n.pt ? String(n.pt.times_received) : "") },
+    { label: "Received", num: true, get: (n) => (n.s ? money(n.s.amount) : n.b ? money(n.b.received) : n.pt ? money(n.pt.received) : "") },
+    { label: "of it before the period", num: true, get: (n) => (n.b ? (+n.b.received_before ? money(n.b.received_before) : "") : n.pt && +n.pt.received_before ? money(n.pt.received_before) : "") },
+    { label: "Pending", num: true, get: (n) => (n.b ? (+n.b.pending ? money(n.b.pending) : "") : n.pt ? money(n.pt.pending) : "") },
+    { label: "Status", get: (n) => (n.b ? status(n.b.status) : "") },
+    { label: "Days from bill", num: true, get: (n) => (n.s ? String(n.s.days) : n.b ? (n.b.days_to_pay ?? "") : n.pt ? (n.pt.avg_days ?? "") : "") },
+    { label: "Days after due", num: true, get: (n) => (n.s ? late(n.s.days_after_due) : n.b && n.b.overdue_days != null ? late(n.b.overdue_days) : "") },
+  ], [...parties.values()].sort(byName).concat([total]), { title: "Party / bill / received" });
+}
+
+// Party-wise outstanding, bill by bill, with what was received against each bill: against its reference in
+// Tally, else oldest bill first (FIFO). Outstanding details (bills with a balance) or bill-wise received analysis (all).
+const pbChoice = { mode: "outstanding" };
+async function partyBillsView(el) {
+  const f = await loadAnalysisFilters();
+  const p = rParams({ mode: pbChoice.mode });
+  if (rcChoice.party) p.set("party", rcChoice.party);
+  const r = await api(`/reports/party-bills?${p}`);
+  const all = r.mode === "all";
+  const status = (s) => (s === "Received" ? `<span class="muted">Received</span>` : s === "Not received" ? `<span class="error">Not received</span>` : `<b>Part received</b>`);
+  const amt = (v) => (+v ? money(v) : "");
+  const parties = new Map();
+  for (const pt of r.parties) parties.set(pt.ledger_id, { label: pt.party, pt, children: [] });
+  for (const b of r.bills) {
+    const pt = parties.get(b.ledger_id);
+    if (!pt) continue;
+    const kids = b.settlements.map((s) => ({ label: `${s.date} · ${s.type} ${s.no || ""}${s.how.startsWith("Advance") ? ` · ${s.how.toLowerCase()}` : ""}${s.before_period ? " (before the period)" : ""}`, s,
+      cls: s.how.startsWith("FIFO") || s.before_period ? "muted" : "",
+      open: s.voucher_id ? () => drillVoucher(s.voucher_id, `${s.type} ${s.no || ""}`) : null }));
+    if (b.voucher_id) kids.unshift({ label: "Open the bill ›", cls: "muted", open: () => drillVoucher(b.voucher_id, `Bill ${b.bill}`) });
+    pt.children.push({ label: b.bill + (b.no_reference ? " (no bill reference)" : "") + (b.previous ? " · previous" : ""), b, children: kids });
+  }
+  for (const a of r.advances) {
+    const pt = parties.get(a.ledger_id);
+    if (pt) pt.children.push({ label: `Advance / on account · ${a.date} · ${a.type} ${a.no || ""}`, adv: a, cls: "muted",
+      open: a.voucher_id ? () => drillVoucher(a.voucher_id, `${a.type} ${a.no || ""}`) : null });
+  }
+  const t = r.total;
+  el.innerHTML = `<p class="small muted">${all ? `<b>Bill-wise received analysis</b>: every sales bill dated ${esc(r.from)} to ${esc(r.to)}, older bills received
+      in that period, and every bill still open on ${esc(r.to)}, also those fully received.`
+      : `<b>Outstanding details</b>: the bills with a balance on ${esc(r.to)}.`}
+      An amount adjusted in Tally against a bill's reference is shown <b>against that bill</b>; amounts with no reference (On Account,
+      no bill-wise details) are set off against the party's <b>oldest open bills first (FIFO)</b>, shown in grey. What is left of them
+      is an advance / on account. Proforma invoices are left out. Click a bill to see what was received.
+      <b>Opening</b>: outstanding on the day before ${esc(r.from)} (bills marked "previous": what was still due on them then);
+      the received columns count what was received from ${esc(r.from)} to ${esc(r.to)}. Party line: Opening + Billed − Received = Closing.</p>
+    <form class="row wrap filters" onsubmit="return false">
+      <label>Show <select id="pb-mode"><option value="outstanding">Outstanding details</option>
+        <option value="all">Bill-wise received analysis (also fully received bills)</option></select></label>
+      <label>Party <input id="rc-party" list="rc-parties" placeholder="all parties" value="${esc(rcChoice.party)}"></label>
+      <datalist id="rc-parties">${f.parties.map((x) => `<option value="${esc(x.name)}">`).join("")}</datalist></form>
+    <div class="cards">
+      <div class="card"><div class="k">Opening outstanding (${esc(r.from)})</div><div class="v">${money(t.opening_outstanding)}</div></div>
+      <div class="card"><div class="k">Billed in the period</div><div class="v">${money(t.billed_in_period)}</div></div>
+      <div class="card"><div class="k">Received in the period</div><div class="v">${money(t.received_in_period)}</div></div>
+      <div class="card"><div class="k">Closing outstanding (${esc(r.to)})</div><div class="v">${money(t.closing_outstanding)}</div></div>
+      <div class="card"><div class="k">of it: bills pending</div><div class="v">${money(t.balance)}</div></div>
+      <div class="card"><div class="k">less advance / on account</div><div class="v">${money(t.advance)}</div></div>
+      <div class="card"><div class="k">Bills</div><div class="v">${t.bills}</div></div></div>
+    <div id="t"></div>`;
+  $("#pb-mode").value = pbChoice.mode;
+  $("#pb-mode").onchange = (e) => { pbChoice.mode = e.target.value; partyBillsView(el).catch((err) => alert(err.message)); };
+  $("#rc-party").onchange = (e) => { rcChoice.party = e.target.value.trim(); partyBillsView(el).catch((err) => alert(err.message)); };
+  const total = { label: "Total", cls: "total", pt: t };
+  const v = (k) => (n) => (n.b ? amt(n.b[k]) : n.pt ? amt(n.pt[k]) : "");
+  treeTable($("#t"), [
+    { label: "Bill date", get: (n) => (n.b ? esc(n.b.bill_date) : "") },
+    { label: "Credit days", num: true, get: (n) => (n.b ? String(n.b.credit_days) : n.pt && n.pt.credit_days != null ? String(n.pt.credit_days) : "") },
+    { label: "Due date", get: (n) => (n.b ? esc(n.b.due_date) : "") },
+    { label: "Opening", num: true, get: (n) => (n.b ? (n.b.previous ? money(n.b.opening) : "") : n.pt ? money(n.pt.opening_outstanding) : "") },
+    { label: "Bill amount / billed", num: true, get: (n) => (n.b ? money(n.b.bill_amount) : n.pt ? money(n.pt.billed_in_period) : "") },
+    { label: "Against reference", num: true, get: (n) => (n.s ? (n.s.how === "FIFO (no reference)" ? "" : money(n.s.amount)) : v("against_ref")(n)) },
+    { label: "By FIFO", num: true, get: (n) => (n.s ? (n.s.how === "FIFO (no reference)" ? money(n.s.amount) : "") : v("fifo")(n)) },
+    { label: "Receipts", num: true, get: (n) => (n.s ? "" : v("receipt")(n)) },
+    { label: "Credit notes", num: true, get: (n) => (n.s ? "" : v("credit_note")(n)) },
+    { label: "Journals / other", num: true, get: (n) => (n.s ? "" : n.b ? amt(+n.b.journal + +n.b.other) : n.pt ? amt(+n.pt.journal + +n.pt.other) : "") },
+    { label: "Total received", num: true, get: (n) => (n.s ? (n.s.before_period ? `<span class="muted">${money(n.s.amount)}</span>` : money(n.s.amount)) : n.b ? money(n.b.received) : n.pt ? money(n.pt.received_in_period) : "") },
+    { label: "Times", num: true, get: (n) => (n.b ? String(n.b.times_received) : n.pt ? String(n.pt.times_received) : "") },
+    { label: "Balance / closing", num: true, get: (n) => (n.adv ? `<span class="muted">-${money(n.adv.amount)}</span>` : n.b ? amt(n.b.balance) : n.pt ? money(n.pt.closing_outstanding) : "") },
+    { label: "Status", get: (n) => (n.b ? status(n.b.status) : "") },
+    { label: "Overdue days", num: true, get: (n) => (n.b && n.b.overdue_days != null ? (n.b.overdue_days > 0 ? `<span class="error">${n.b.overdue_days}</span>` : "0") : "") },
+  ], [...parties.values()].sort(byName).concat([total]), { title: "Party / bill / received" });
 }
 
 // ------------------------------------------------------------------ GST reports

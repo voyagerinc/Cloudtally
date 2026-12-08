@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -527,6 +527,475 @@ def _fifo_adjust(items: list[dict], unadjusted: list[dict]) -> None:
             d["adjusted"] += take
             c["amount"] += take
             c["adjusted"] -= take
+
+
+def receipt_fifo(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, kind: str = "receivable", *,
+                 ledger_id: uuid.UUID | None = None, include: str = "receipts") -> dict:
+    """Receipt analysis by FIFO: each amount received in the period, and the bills it paid.
+
+    The party's amounts are taken in date order, ignoring the bill references made in Tally: every credit
+    (receipt, credit note, journal) pays the oldest open debit (opening bill, sales invoice, debit note) first.
+    A credit before its bill is an advance: the next bill takes it (its days are then negative). What is not
+    set off by the end of the period stays an advance / on account.
+
+    Rows: one per receipt and bill it paid: bill date and amount, amount adjusted, days from the bill (and
+    from its due date) to the receipt. include: "receipts" (Receipt vouchers) or "all" (also credit notes,
+    journals and other credits).
+
+    Proforma invoices (and quotations, estimates) are memos, not bills: they are left out altogether.
+
+    bills: the same set-off seen bill by bill: each bill of the period (and each older bill paid in the period
+    or still open at its end) with every receipt or credit that paid it, what is pending, and in how many days
+    it was paid. All credits count there (a credit note pays a bill as much as a receipt). Bills listed: the
+    sales invoices of every sales voucher type, and the opening bills; other debits (journals, debit notes)
+    still take their turn in the set-off, but are not listed."""
+    from app.reports.analysis import MEMO_TYPE
+    sign = 1 if kind == "receivable" else -1
+    root_name = "Sundry Debtors" if kind == "receivable" else "Sundry Creditors"
+    groups = _groups(db, company_id)
+    wanted = {gid for gid, g in groups.items() if root_name in g["path"]}
+    q = select(Ledger).where(Ledger.company_id == company_id, Ledger.group_id.in_(wanted))
+    if ledger_id:
+        q = q.where(Ledger.id == ledger_id)
+    ledgers = {led.id: led for led in db.scalars(q)}
+    company = db.get(Company, company_id)
+    opening_day = company.books_from - timedelta(days=1)
+
+    events: dict[uuid.UUID, list[dict]] = defaultdict(list)
+    for lid, led in ledgers.items():          # opening bills, then the rest of the opening balance
+        in_bills = ZERO
+        for ob in led.opening_bills or []:
+            amount = Decimal(ob["amount"])
+            in_bills += amount
+            events[lid].append({"date": date.fromisoformat(ob["date"]) if ob.get("date") else opening_day,
+                                "no": ob["name"], "type": "Opening bill", "base": "Opening", "voucher_id": None,
+                                "amount": amount * sign,
+                                "due": date.fromisoformat(ob["due_date"]) if ob.get("due_date") else None})
+        if (rest := (led.opening_balance or ZERO) - in_bills) != ZERO:
+            events[lid].append({"date": opening_day, "no": "Opening balance", "type": "Opening balance",
+                                "base": "Opening", "voucher_id": None, "amount": rest * sign, "due": None})
+    if ledgers:
+        stmt = (select(VoucherEntry.ledger_id, Voucher.id, Voucher.voucher_date, Voucher.voucher_number,
+                       VoucherType.name, VoucherType.base_type, func.sum(VoucherEntry.amount))
+                .join(Voucher, Voucher.id == VoucherEntry.voucher_id)
+                .join(VoucherType, VoucherType.id == Voucher.voucher_type_id)
+                .where(Voucher.company_id == company_id, Voucher.status == POSTED, Voucher.voucher_date <= to_date,
+                       VoucherType.affects_accounts.is_(True), VoucherEntry.ledger_id.in_(ledgers.keys()))
+                .group_by(VoucherEntry.ledger_id, Voucher.id, Voucher.voucher_date, Voucher.voucher_number,
+                          VoucherType.name, VoucherType.base_type))
+        rows = db.execute(stmt).all()
+        # the bill name and due date Tally gave a bill (New Ref), by the bill's voucher
+        refs = {(vid, lid): (name, due) for vid, lid, name, due in db.execute(
+            select(Voucher.id, VoucherEntry.ledger_id, func.min(BillAllocation.name), func.min(BillAllocation.due_date))
+            .join(VoucherEntry, VoucherEntry.id == BillAllocation.entry_id)
+            .join(Voucher, Voucher.id == VoucherEntry.voucher_id)
+            .where(Voucher.company_id == company_id, Voucher.voucher_date <= to_date,
+                   VoucherEntry.ledger_id.in_(ledgers.keys()), BillAllocation.ref_type.in_(("New Ref", "Advance")))
+            .group_by(Voucher.id, VoucherEntry.ledger_id))}
+        for lid, vid, vdate, no, tname, base, amount in rows:
+            if amount and not MEMO_TYPE.search(tname or ""):
+                ref, due = refs.get((vid, lid), (None, None))
+                events[lid].append({"date": vdate, "no": ref or no or "", "voucher_no": no or "", "type": tname,
+                                    "base": base, "voucher_id": vid, "amount": amount * sign, "due": due})
+
+    out, parties, bill_rows, bill_parties = [], [], [], []
+    btot = {"bills": 0, "times": 0, "amount": ZERO, "before": ZERO, "in_period": ZERO, "pending": ZERO, "weighted": ZERO,
+            "settled": ZERO}
+    tot = {"received": ZERO, "adjusted": ZERO, "advance": ZERO, "weighted": ZERO, "weighted_due": ZERO}
+    for lid, evs in events.items():
+        led = ledgers[lid]
+        # same day: the bill first, so a receipt of the invoice's own day pays it
+        evs.sort(key=lambda e: (e["date"], 0 if e["amount"] > 0 else 1, e["no"]))
+        open_bills: list[dict] = []           # debits not yet paid, oldest first
+        open_credits: list[dict] = []         # credits not yet used (advances), oldest first
+        credits: list[dict] = []
+        all_bills: list[dict] = []
+        for e in evs:
+            if e["amount"] > 0:               # a bill
+                bill = {**e, "left": e["amount"], "paid": [],
+                        "due": e["due"] or (e["date"] + timedelta(days=led.credit_days or 0))}
+                all_bills.append(bill)
+                while bill["left"] > 0 and open_credits:
+                    c = open_credits[0]
+                    take = min(bill["left"], c["left"])
+                    c["allocs"].append((bill, take))
+                    bill["paid"].append((c, take))
+                    c["left"] -= take
+                    bill["left"] -= take
+                    if c["left"] == 0:
+                        open_credits.pop(0)
+                if bill["left"] > 0:
+                    open_bills.append(bill)
+            else:                             # a receipt / credit
+                c = {**e, "amount": -e["amount"], "left": -e["amount"], "allocs": []}
+                credits.append(c)
+                while c["left"] > 0 and open_bills:
+                    bill = open_bills[0]
+                    take = min(bill["left"], c["left"])
+                    c["allocs"].append((bill, take))
+                    bill["paid"].append((c, take))
+                    c["left"] -= take
+                    bill["left"] -= take
+                    if bill["left"] == 0:
+                        open_bills.pop(0)
+                if c["left"] > 0:
+                    open_credits.append(c)
+        p = {"party": led.name, "ledger_id": str(lid), "receipts": 0, "received": ZERO, "adjusted": ZERO,
+             "advance": ZERO, "weighted": ZERO, "weighted_due": ZERO}
+        for c in credits:
+            if not (from_date <= c["date"] <= to_date) or c["base"] == "Opening":
+                continue
+            if include != "all" and c["base"] != ("Receipt" if kind == "receivable" else "Payment"):
+                continue
+            p["receipts"] += 1
+            p["received"] += c["amount"]
+            base = {"party": led.name, "ledger_id": str(lid), "receipt_voucher_id": str(c["voucher_id"]),
+                    "receipt_date": str(c["date"]), "receipt_no": c.get("voucher_no") or c["no"], "receipt_type": c["type"],
+                    "receipt_amount": m(c["amount"])}
+            for bill, take in c["allocs"]:
+                days = (c["date"] - bill["date"]).days
+                late = (c["date"] - bill["due"]).days
+                p["adjusted"] += take
+                p["weighted"] += take * days
+                p["weighted_due"] += take * late
+                out.append({**base, "bill": bill["no"], "bill_type": bill["type"],
+                            "bill_voucher_id": str(bill["voucher_id"] or ""), "bill_date": str(bill["date"]),
+                            "bill_amount": m(bill["amount"]), "due_date": str(bill["due"]), "adjusted": m(take),
+                            "days": days, "days_after_due": late})
+            if c["left"] > 0:
+                p["advance"] += c["left"]
+                out.append({**base, "bill": "Advance / on account", "bill_type": None, "bill_voucher_id": "",
+                            "bill_date": None, "bill_amount": None, "due_date": None, "adjusted": m(c["left"]),
+                            "days": None, "days_after_due": None})
+        if p["receipts"]:
+            for k in ("received", "adjusted", "advance", "weighted", "weighted_due"):
+                tot[k] += p[k]
+            parties.append(p)
+        bp = {"party": led.name, "ledger_id": str(lid), "bills": 0, "times": 0, "amount": ZERO, "before": ZERO,
+              "in_period": ZERO, "pending": ZERO, "weighted": ZERO, "settled": ZERO}
+        for bill in all_bills:
+            before = sum((t for c, t in bill["paid"] if c["date"] < from_date), ZERO)
+            in_period = sum((t for c, t in bill["paid"] if c["date"] >= from_date), ZERO)
+            if bill["base"] not in ("Sales", "Opening"):
+                continue                      # only sales invoices (and opening bills) are listed
+            if not (from_date <= bill["date"] <= to_date or in_period or bill["left"] > 0):
+                continue
+            paid_on = max(c["date"] for c, _ in bill["paid"]) if bill["paid"] and bill["left"] == 0 else None
+            settlements = [{"date": str(c["date"]), "voucher_id": str(c["voucher_id"] or ""), "type": c["type"],
+                            "no": c.get("voucher_no") or c["no"], "amount": m(t), "days": (c["date"] - bill["date"]).days,
+                            "days_after_due": (c["date"] - bill["due"]).days} for c, t in bill["paid"]]
+            for c, t in bill["paid"]:
+                bp["weighted"] += t * (c["date"] - bill["date"]).days
+                bp["settled"] += t
+            bp["bills"] += 1
+            bp["times"] += len(settlements)
+            bp["amount"] += bill["amount"]
+            bp["before"] += before
+            bp["in_period"] += in_period
+            bp["pending"] += bill["left"]
+            bill_rows.append({
+                "party": led.name, "ledger_id": str(lid), "bill": bill["no"], "bill_type": bill["type"],
+                "bill_voucher_id": str(bill["voucher_id"] or ""), "bill_date": str(bill["date"]),
+                "due_date": str(bill["due"]), "bill_amount": m(bill["amount"]), "received_before": m(before),
+                "received_in_period": m(in_period), "received": m(before + in_period), "times_received": len(settlements),
+                "pending": m(bill["left"]),
+                "status": "Paid" if bill["left"] == 0 else "Unpaid" if not bill["paid"] else "Part paid",
+                "paid_on": str(paid_on) if paid_on else None,
+                "days_to_pay": (paid_on - bill["date"]).days if paid_on else None,
+                "overdue_days": max(0, (to_date - bill["due"]).days) if bill["left"] > 0 else None,
+                "settlements": settlements})
+        if bp["bills"]:
+            for k in ("bills", "times", "amount", "before", "in_period", "pending", "weighted", "settled"):
+                btot[k] += bp[k]
+            bill_parties.append(bp)
+
+    def avg(w, a):
+        return round(float(w / a), 1) if a else None
+    parties.sort(key=lambda p: p["party"].casefold())
+    out.sort(key=lambda r: (r["party"].casefold(), r["receipt_date"], r["receipt_no"], r["bill_date"] or "9999"))
+    bill_rows.sort(key=lambda b: (b["party"].casefold(), b["bill_date"], b["bill"]))
+    bill_parties.sort(key=lambda p: p["party"].casefold())
+
+    def bsum(p):
+        return {"bills": p["bills"], "times_received": p["times"], "bill_amount": m(p["amount"]),
+                "received": m(p["before"] + p["in_period"]), "received_before": m(p["before"]),
+                "received_in_period": m(p["in_period"]), "pending": m(p["pending"]),
+                "avg_days": avg(p["weighted"], p["settled"])}
+    return {"from": str(from_date), "to": str(to_date), "kind": kind, "include": include, "rows": out,
+            "bills": bill_rows,
+            "bill_parties": [{"party": p["party"], "ledger_id": p["ledger_id"], **bsum(p)} for p in bill_parties],
+            "bill_total": bsum(btot),
+            "parties": [{"party": p["party"], "ledger_id": p["ledger_id"], "receipts": p["receipts"],
+                         "received": m(p["received"]), "adjusted": m(p["adjusted"]), "advance": m(p["advance"]),
+                         "avg_days": avg(p["weighted"], p["adjusted"]),
+                         "avg_days_after_due": avg(p["weighted_due"], p["adjusted"])} for p in parties],
+            "total": {"received": m(tot["received"]), "adjusted": m(tot["adjusted"]), "advance": m(tot["advance"]),
+                      "avg_days": avg(tot["weighted"], tot["adjusted"]),
+                      "avg_days_after_due": avg(tot["weighted_due"], tot["adjusted"])}}
+
+
+RECEIVED_BY = {"Receipt": "receipt", "Credit Note": "credit_note", "Journal": "journal"}
+
+
+def party_bills(db: Session, company_id: uuid.UUID, from_date: date, to_date: date, kind: str = "receivable", *,
+                ledger_id: uuid.UUID | None = None, mode: str = "outstanding") -> dict:
+    """Party-wise outstanding, bill by bill: bill no., date, amount, every amount received against it, the
+    received total split (against the bill's reference / by FIFO; receipts / credit notes / journals / other)
+    and the balance.
+
+    A receipt (or credit note, journal) adjusted in Tally against a bill reference pays that bill. Amounts with
+    no reference (On Account, no bill-wise details, a reference to no known bill, the rest of the opening balance)
+    pay the party's oldest open bills first (FIFO); what they cannot pay is an advance / on account. An amount
+    received beyond a bill's own amount is carried to the next oldest bills the same way.
+    Proforma invoices, quotations and estimates are memos: left out.
+
+    mode "outstanding": bills with a balance on to_date (and advances). mode "all": bill-wise received analysis,
+    also the bills fully received: those dated in the period, older ones received in it, and every open one."""
+    from app.reports.analysis import MEMO_TYPE
+    sign = 1 if kind == "receivable" else -1
+    root_name = "Sundry Debtors" if kind == "receivable" else "Sundry Creditors"
+    groups = _groups(db, company_id)
+    wanted = {gid for gid, g in groups.items() if root_name in g["path"]}
+    q = select(Ledger).where(Ledger.company_id == company_id, Ledger.group_id.in_(wanted))
+    if ledger_id:
+        q = q.where(Ledger.id == ledger_id)
+    ledgers = {led.id: led for led in db.scalars(q)}
+    memo = {t.id for t in db.scalars(select(VoucherType).where(VoucherType.company_id == company_id))
+            if MEMO_TYPE.search(t.name or "")}
+    company = db.get(Company, company_id)
+    opening_day = company.books_from - timedelta(days=1)
+
+    bills: dict[tuple, dict] = {}
+    adv_refs: dict[tuple, dict] = {}          # advances (and credits) received under a reference of their own
+    refs: list[dict] = []                     # amounts adjusted against a bill reference
+    loose: list[dict] = []                    # amounts with no reference: set off by FIFO
+
+    def new_bill(lid, name, day, due, src, no_ref=False):
+        return {"lid": lid, "bill": name, "date": day, "due": due, "voucher_id": src.get("voucher_id"),
+                "voucher_type": src.get("type"), "voucher_no": src.get("no"), "amount": ZERO, "no_ref": no_ref,
+                "settlements": []}
+
+    if ledgers:
+        base_q = (select(VoucherEntry.id, VoucherEntry.ledger_id, VoucherEntry.amount, Voucher.id, Voucher.voucher_date,
+                         Voucher.voucher_number, VoucherType.name, VoucherType.base_type)
+                  .join(Voucher, Voucher.id == VoucherEntry.voucher_id)
+                  .join(VoucherType, VoucherType.id == Voucher.voucher_type_id)
+                  .where(Voucher.company_id == company_id, Voucher.status == POSTED, Voucher.voucher_date <= to_date,
+                         VoucherType.affects_accounts.is_(True), VoucherEntry.ledger_id.in_(ledgers.keys()),
+                         VoucherType.id.not_in(memo) if memo else true()))
+        entries = {eid: {"lid": lid, "amount": amt, "voucher_id": vid, "date": vd, "no": vno or "", "type": tn,
+                         "base": bt} for eid, lid, amt, vid, vd, vno, tn, bt in db.execute(base_q)}
+        allocated: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+        alloc_q = (select(BillAllocation.entry_id, BillAllocation.name, BillAllocation.ref_type, BillAllocation.amount,
+                          BillAllocation.due_date)
+                   .join(VoucherEntry, VoucherEntry.id == BillAllocation.entry_id)
+                   .join(Voucher, Voucher.id == VoucherEntry.voucher_id)
+                   .where(Voucher.company_id == company_id, Voucher.voucher_date <= to_date,
+                          VoucherEntry.ledger_id.in_(ledgers.keys())))
+        for eid, name, ref_type, amount, due in db.execute(alloc_q):
+            e = entries.get(eid)
+            if e is None:                     # a memo or unposted voucher
+                continue
+            allocated[eid] += amount
+            signed = amount * sign
+            if ref_type in ("New Ref", "Advance") and name and signed > 0:
+                b = bills.setdefault((e["lid"], name), new_bill(e["lid"], name, e["date"], due, e))
+                b["amount"] += signed
+                if e["date"] < b["date"]:
+                    b.update(date=e["date"], due=due or b["due"], voucher_id=e["voucher_id"],
+                             voucher_type=e["type"], voucher_no=e["no"])
+            elif ref_type in ("New Ref", "Advance") and name and signed < 0:
+                # an advance under its own reference: the bill adjusted later against it (Agst Ref) uses it
+                a = adv_refs.setdefault((e["lid"], name), {**e, "amount": ZERO, "left": ZERO, "ref": name})
+                a["amount"] += signed
+                a["left"] -= signed
+            elif ref_type == "Agst Ref" and name:
+                refs.append({**e, "name": name, "amount": signed})
+            else:                             # On Account, a credit raised as a new reference
+                loose.append({**e, "amount": signed})
+        for eid, e in entries.items():        # no bill-wise details, or only partly allocated
+            if (rest := e["amount"] - allocated.get(eid, ZERO)) != ZERO:
+                loose.append({**e, "amount": rest * sign})
+    for lid, led in ledgers.items():          # opening bills, and the rest of the opening balance
+        in_bills = ZERO
+        for ob in led.opening_bills or []:
+            amount = Decimal(ob["amount"])
+            in_bills += amount
+            day = date.fromisoformat(ob["date"]) if ob.get("date") else opening_day
+            src = {"type": "Opening bill", "no": ob["name"]}
+            if amount * sign > 0:
+                b = bills.setdefault((lid, ob["name"]), new_bill(lid, ob["name"], day, None, src))
+                b["amount"] += amount * sign
+                b.update(date=day, voucher_id=None, voucher_type="Opening bill", voucher_no=ob["name"],
+                         due=date.fromisoformat(ob["due_date"]) if ob.get("due_date") else None)
+            else:
+                loose.append({"lid": lid, "amount": amount * sign, "voucher_id": None, "date": day,
+                              "no": ob["name"], "type": "Opening advance", "base": "Opening"})
+        if (rest := (led.opening_balance or ZERO) - in_bills) != ZERO:
+            loose.append({"lid": lid, "amount": rest * sign, "voucher_id": None, "date": opening_day,
+                          "no": "Opening balance", "type": "Opening balance", "base": "Opening"})
+
+    def settle(b, src, amount, how):
+        b["settlements"].append({"date": src["date"], "voucher_id": src.get("voucher_id"), "type": src["type"],
+                                 "no": src.get("no") or "", "base": src.get("base"), "amount": amount, "how": how})
+
+    # 1. against the bill's own reference
+    for r in sorted(refs, key=lambda r: r["date"]):
+        b = bills.get((r["lid"], r["name"]))
+        a = adv_refs.get((r["lid"], r["name"]))
+        if b is not None:
+            settle(b, r, -r["amount"], "Against reference")
+        elif a is not None and r["amount"] > 0:
+            # a bill adjusted against an advance's reference: the bill (named by its voucher number) is paid
+            # by that advance, as far as it goes
+            bill = bills.setdefault((r["lid"], f"\0{r['voucher_id']}:{r['no']}"),
+                                    new_bill(r["lid"], r["no"] or r["name"], r["date"], None, r))
+            bill["amount"] += r["amount"]
+            take = min(a["left"], r["amount"])
+            if take > 0:
+                settle(bill, {**a, "no": a["no"] or a["ref"]}, take, f"Advance against reference {a['ref']}")
+                a["left"] -= take
+        else:                                 # the bill is not in the books (or a memo): FIFO
+            loose.append(r)
+    # amounts without a bill reference that the party owes: bills of their own (named by the voucher number)
+    for x in loose:
+        if x["amount"] > 0:
+            name = x["no"] or "On Account"
+            b = bills.setdefault((x["lid"], f"\0{x['voucher_id']}:{name}"),
+                                 new_bill(x["lid"], name, x["date"], None, x, no_ref=True))
+            b["amount"] += x["amount"]
+    credits = [{**x, "left": -x["amount"]} for x in loose if x["amount"] < 0]
+    credits += [a for a in adv_refs.values() if a["left"] > 0]       # advances not (fully) adjusted: FIFO
+    # received beyond a bill's amount: carried to the next bills
+    for b in bills.values():
+        over = sum((s["amount"] for s in b["settlements"]), ZERO) - b["amount"]
+        if over > 0 and b["settlements"]:
+            last = b["settlements"][-1]
+            settle(b, {**last, "type": "Excess carried to other bills", "no": "", "voucher_id": None}, -over,
+                   "Carried forward")
+            credits.append({**last, "lid": b["lid"], "left": over, "type": last["type"],
+                            "no": f"{last['no']} (excess on bill {b['bill']})"})
+    # 2. without a reference: the oldest open bills first
+    by_party: dict[uuid.UUID, list[dict]] = defaultdict(list)
+    for b in bills.values():
+        b["left"] = b["amount"] - sum((s["amount"] for s in b["settlements"]), ZERO)
+        by_party[b["lid"]].append(b)
+    for lst in by_party.values():
+        lst.sort(key=lambda b: (b["date"], b["bill"]))
+    advances = []
+    for c in sorted(credits, key=lambda c: c["date"]):
+        for b in by_party[c["lid"]]:
+            if c["left"] <= 0:
+                break
+            if b["left"] <= 0:
+                continue
+            take = min(c["left"], b["left"])
+            settle(b, c, take, "FIFO (no reference)")
+            b["left"] -= take
+            c["left"] -= take
+        if c["left"] > 0:
+            advances.append(c)
+
+    # The parties' books: balance before the period (opening outstanding), billed and received in it, closing.
+    book = defaultdict(lambda: {"opening": ZERO, "billed": ZERO, "received": ZERO})
+    for lid, led in ledgers.items():
+        book[lid]["opening"] += (led.opening_balance or ZERO) * sign
+    for e in (entries.values() if ledgers else ()):
+        amt = e["amount"] * sign
+        if e["date"] < from_date:
+            book[e["lid"]]["opening"] += amt
+        elif amt > 0:
+            book[e["lid"]]["billed"] += amt
+        else:
+            book[e["lid"]]["received"] -= amt
+
+    def when(sv, b):                          # an advance counts from the day of the bill it paid
+        return max(sv["date"], b["date"])
+
+    def keep(b):
+        received_in = any(from_date <= when(sv, b) <= to_date for sv in b["settlements"])
+        if mode == "outstanding":
+            return b["left"] != 0
+        return b["left"] != 0 or from_date <= b["date"] <= to_date or received_in
+
+    KEYS = ("bill_amount", "billed", "opening", "against_ref", "fifo", "receipt", "credit_note", "journal", "other",
+            "received", "balance")
+    rows, parties = [], {}
+    total = dict.fromkeys(KEYS, ZERO)
+    total.update(bills=0, times=0)
+    for b in sorted(bills.values(), key=lambda b: (ledgers[b["lid"]].name.casefold(), b["date"], b["bill"])):
+        if not keep(b):
+            continue
+        led = ledgers[b["lid"]]
+        due = b["due"] or (b["date"] + timedelta(days=led.credit_days or 0))
+        previous = b["date"] < from_date
+        before = sum((sv["amount"] for sv in b["settlements"] if when(sv, b) < from_date), ZERO)
+        in_period = [sv for sv in b["settlements"] if when(sv, b) >= from_date]
+        split = dict.fromkeys(("against_ref", "fifo", "receipt", "credit_note", "journal", "other"), ZERO)
+        for sv in in_period:
+            split["fifo" if sv["how"].startswith("FIFO") else "against_ref"] += sv["amount"]
+            split[RECEIVED_BY.get(sv["base"], "other")] += sv["amount"]
+        received = sum((sv["amount"] for sv in in_period), ZERO)
+        real = [sv for sv in in_period if sv["how"] != "Carried forward"]
+        everything = [sv for sv in b["settlements"] if sv["how"] != "Carried forward"]
+        opening = b["amount"] - before if previous else ZERO
+        row = {"party": led.name, "ledger_id": str(b["lid"]), "bill": b["bill"], "no_reference": b["no_ref"],
+               "voucher_id": str(b["voucher_id"] or ""), "voucher_type": b["voucher_type"],
+               "voucher_no": b["voucher_no"], "bill_date": str(b["date"]), "due_date": str(due),
+               "credit_days": (due - b["date"]).days, "previous": previous,
+               "bill_amount": m(b["amount"]), "received_before": m(before), "opening": m(opening),
+               **{k: m(v) for k, v in split.items()}, "received": m(received),
+               "times_received": len(real), "balance": m(b["left"]),
+               "status": "Received" if b["left"] == 0 else "Not received" if not everything else "Part received",
+               "overdue_days": max(0, (to_date - due).days) if b["left"] > 0 else None,
+               "settlements": [{**sv, "date": str(sv["date"]), "voucher_id": str(sv["voucher_id"] or ""),
+                                "amount": m(sv["amount"]), "before_period": when(sv, b) < from_date}
+                               for sv in b["settlements"]]}
+        rows.append(row)
+        p = parties.setdefault(b["lid"], {"party": led.name, "ledger_id": str(b["lid"]), "bills": 0, "times": 0,
+                                          **dict.fromkeys(KEYS, ZERO)})
+        vals = {"bill_amount": b["amount"], "billed": ZERO if previous else b["amount"], "opening": opening,
+                **split, "received": received, "balance": b["left"]}
+        for d in (p, total):
+            d["bills"] += 1
+            d["times"] += len(real)
+            for k in KEYS:
+                d[k] += vals[k]
+    adv_rows = []
+    for c in advances:
+        led = ledgers[c["lid"]]
+        adv_rows.append({"party": led.name, "ledger_id": str(c["lid"]), "date": str(c["date"]), "type": c["type"],
+                         "no": c.get("no") or "", "voucher_id": str(c.get("voucher_id") or ""),
+                         "amount": m(c["left"])})
+        p = parties.setdefault(c["lid"], {"party": led.name, "ledger_id": str(c["lid"]), "bills": 0, "times": 0,
+                                          **dict.fromkeys(KEYS, ZERO)})
+        p["advance"] = p.get("advance", ZERO) + c["left"]
+        total["advance"] = total.get("advance", ZERO) + c["left"]
+    # a party with an opening outstanding or a movement in the period is listed, also when nothing is open now
+    for lid, bk in book.items():
+        if lid not in parties and any(bk.values()):
+            parties[lid] = {"party": ledgers[lid].name, "ledger_id": str(lid), "bills": 0, "times": 0,
+                            **dict.fromkeys(KEYS, ZERO)}
+    btot = {"opening": ZERO, "billed": ZERO, "received": ZERO}
+    for lid, bk in book.items():
+        if lid in parties:
+            for k in btot:
+                btot[k] += bk[k]
+
+    def out(d, bk):
+        adv = d.get("advance", ZERO)
+        return {"bills": d["bills"], "times_received": d["times"], **{k: m(d[k]) for k in KEYS},
+                "advance": m(adv), "net_balance": m(d["balance"] - adv),
+                # the books: opening outstanding (all before the period), billed and received in it, closing
+                "opening_outstanding": m(bk["opening"]), "billed_in_period": m(bk["billed"]),
+                "received_in_period": m(bk["received"]), "closing_outstanding": m(bk["opening"] + bk["billed"] - bk["received"])}
+    return {"from": str(from_date), "to": str(to_date), "kind": kind, "mode": mode, "bills": rows,
+            "advances": sorted(adv_rows, key=lambda a: (a["party"].casefold(), a["date"])),
+            "parties": [{"party": p["party"], "ledger_id": p["ledger_id"],
+                         "credit_days": ledgers[uuid.UUID(p["ledger_id"])].credit_days,
+                         **out(p, book[uuid.UUID(p["ledger_id"])])}
+                        for p in sorted(parties.values(), key=lambda p: p["party"].casefold())],
+            "total": out(total, btot)}
 
 
 def _is_tax_ledger(ledger, groups: dict) -> bool:
